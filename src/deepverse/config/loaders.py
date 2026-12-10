@@ -1,0 +1,252 @@
+"""Configuration loaders and savers for YAML, JSON, and legacy DeepVerse v1 MATLAB (.m) files."""
+
+from __future__ import annotations
+
+import ast
+import copy
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from .schema import DeepVerseConfig
+
+_MATLAB_ASSIGN_RE = re.compile(r"^dv\.([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*=\s*(.*?)\s*;?\s*$")
+_MATLAB_RANGE_RE = re.compile(
+    r"^\[\s*(-?\d+)\s*:\s*(-?\d+)(?:\s*:\s*(-?\d+))?\s*\]$"
+)
+
+
+def _strip_matlab_comment(line: str) -> str:
+    """Strip a MATLAB ``%`` comment outside single/double quotes."""
+    in_single = False
+    in_double = False
+    for idx, ch in enumerate(line):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "%" and not in_single and not in_double:
+            return line[:idx]
+    return line
+
+
+def _parse_matlab_value(raw_expr: str) -> Any:
+    """Safely parse a MATLAB config RHS expression without ``eval()``."""
+    expr = raw_expr.strip()
+    if expr == "" or expr == "[]":
+        return None
+
+    # MATLAB range syntax: [start:end] or [start:step:end]
+    range_match = _MATLAB_RANGE_RE.match(expr)
+    if range_match:
+        start = int(range_match.group(1))
+        if range_match.group(3) is not None:
+            step = int(range_match.group(2))
+            end = int(range_match.group(3))
+        else:
+            step = 1
+            end = int(range_match.group(2))
+        if step == 0:
+            raise ValueError(f"MATLAB range step cannot be zero: {expr!r}")
+        stop = end + 1 if step > 0 else end - 1
+        return list(range(start, stop, step))
+
+    # Handle Python-style raw string prefixes sometimes written in DeepVerse v1 config.m
+    if len(expr) >= 3 and expr[0] in ("r", "R") and expr[1] in ("'", '"') and expr[-1] == expr[1]:
+        return expr[2:-1]
+
+    # Map MATLAB booleans to Python literals (outside quotes)
+    if expr == "true":
+        return True
+    if expr == "false":
+        return False
+
+    try:
+        return ast.literal_eval(expr)
+    except (SyntaxError, ValueError) as exc:
+        raise ValueError(f"Could not safely parse MATLAB value expression: {expr!r}") from exc
+
+
+def _assign_nested(target: dict[str, Any], keys: list[str], value: Any) -> None:
+    cur = target
+    for key in keys[:-1]:
+        nxt = cur.get(key)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            cur[key] = nxt
+        cur = nxt
+    cur[keys[-1]] = value
+
+
+def parse_legacy_matlab_config(text: str) -> dict[str, Any]:
+    """Parse a legacy DeepVerse v1 ``config.m`` file into a nested dictionary."""
+    params: dict[str, Any] = {}
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        line = _strip_matlab_comment(raw_line).strip()
+        if not line:
+            continue
+        match = _MATLAB_ASSIGN_RE.match(line)
+        if not match:
+            continue
+        dotted_key, raw_val = match.group(1), match.group(2)
+        try:
+            parsed = _parse_matlab_value(raw_val)
+        except ValueError as exc:
+            raise ValueError(f"Error parsing line {line_no} ({dotted_key}): {exc}") from exc
+        _assign_nested(params, dotted_key.split("."), parsed)
+    return params
+
+
+def _normalize_antenna_dict(ant: Any) -> Any:
+    if isinstance(ant, list):
+        return [_normalize_antenna_dict(item) for item in ant]
+    if not isinstance(ant, dict):
+        return ant
+
+    out = copy.deepcopy(ant)
+    if "FoV" in out:
+        fov_val = out.pop("FoV")
+        out.setdefault("fov", fov_val)
+
+    for nullable_key in ("fov", "rotation"):
+        if nullable_key in out and out[nullable_key] == []:
+            out[nullable_key] = None
+
+    if "shape" in out and isinstance(out["shape"], list):
+        out["shape"] = tuple(out["shape"])
+    if "spacing" in out and isinstance(out["spacing"], list):
+        if len(out["spacing"]) == 1:
+            out["spacing"] = float(out["spacing"][0])
+        else:
+            out["spacing"] = tuple(out["spacing"])
+    if "rotation" in out and isinstance(out["rotation"], list):
+        out["rotation"] = tuple(out["rotation"])
+    if "fov" in out and isinstance(out["fov"], list):
+        out["fov"] = tuple(out["fov"])
+    return out
+
+
+def normalize_legacy_dict(raw: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a legacy DeepVerse v1 config dictionary into the DeepVerse v2 schema layout.
+
+    Safe to call on dictionaries that already follow the v2 schema.
+    """
+    data = copy.deepcopy(raw)
+
+    # Top-level sensor flags (v1 flat keys -> v2 sensors block)
+    sensors = dict(data.pop("sensors", {}) or {})
+    if "camera" in data:
+        sensors.setdefault("camera", bool(data.pop("camera")))
+    if "camera_id" in data:
+        sensors.setdefault("camera_ids", data.pop("camera_id"))
+    if "lidar" in data:
+        sensors.setdefault("lidar", bool(data.pop("lidar")))
+    if "position" in data:
+        sensors.setdefault("position", bool(data.pop("position")))
+    if sensors:
+        data["sensors"] = sensors
+
+    # Coerce basestations / scenes if scalar
+    if "basestations" in data and isinstance(data["basestations"], int):
+        data["basestations"] = [data["basestations"]]
+    if "scenes" in data and isinstance(data["scenes"], int):
+        data["scenes"] = [data["scenes"]]
+
+    # Communication block
+    if isinstance(data.get("comm"), dict):
+        comm = data["comm"]
+        if "OFDM" in comm:
+            ofdm_legacy = comm.pop("OFDM")
+            comm.setdefault("ofdm", ofdm_legacy)
+        if "enable_Doppler" in comm:
+            comm.setdefault("enable_doppler", bool(comm.pop("enable_Doppler")))
+        if "enable_doppler" in comm:
+            comm["enable_doppler"] = bool(comm["enable_doppler"])
+        if "generate_OFDM_channels" in comm:
+            comm.setdefault("generate_ofdm_channels", bool(comm.pop("generate_OFDM_channels")))
+
+        rx_filter_legacy = comm.pop("activate_RX_filter", None)
+        if isinstance(comm.get("ofdm"), dict):
+            ofdm = comm["ofdm"]
+            if "bandwidth" in ofdm and "bandwidth_hz" not in ofdm:
+                # Legacy DeepVerse v1 stores OFDM.bandwidth in GHz (consts.PARAMSET_OFDM_BW_MULT = 1e9)
+                ofdm["bandwidth_hz"] = float(ofdm.pop("bandwidth")) * 1e9
+            if "RX_filter" in ofdm and "rx_filter" not in ofdm:
+                ofdm["rx_filter"] = bool(ofdm.pop("RX_filter"))
+            if rx_filter_legacy is not None and "rx_filter" not in ofdm:
+                ofdm["rx_filter"] = bool(rx_filter_legacy)
+
+        for key in ("bs_antenna", "ue_antenna"):
+            if key in comm:
+                comm[key] = _normalize_antenna_dict(comm[key])
+
+    # Radar block
+    if isinstance(data.get("radar"), dict):
+        radar = data["radar"]
+        if "FMCW" in radar:
+            fmcw_legacy = radar.pop("FMCW")
+            radar.setdefault("fmcw", fmcw_legacy)
+        if isinstance(radar.get("fmcw"), dict):
+            fmcw = radar["fmcw"]
+            if "Fs" in fmcw and "fs" not in fmcw:
+                fmcw["fs"] = fmcw.pop("Fs")
+            if "T_period" in fmcw and "t_period" not in fmcw:
+                fmcw["t_period"] = fmcw.pop("T_period")
+        for key in ("tx_antenna", "rx_antenna"):
+            if key in radar:
+                radar[key] = _normalize_antenna_dict(radar[key])
+
+    return data
+
+
+def load_config(source: str | Path | dict[str, Any] | DeepVerseConfig) -> DeepVerseConfig:
+    """Load and validate a DeepVerse v2 configuration from YAML, JSON, legacy ``.m``, or dict."""
+    if isinstance(source, DeepVerseConfig):
+        return source.model_copy(deep=True)
+
+    if isinstance(source, dict):
+        return DeepVerseConfig.model_validate(normalize_legacy_dict(source))
+
+    path = Path(source)
+    if not path.is_file():
+        raise FileNotFoundError(f"Configuration file not found: {path}")
+
+    suffix = path.suffix.lower()
+    text = path.read_text(encoding="utf-8")
+
+    if suffix in (".yaml", ".yml"):
+        raw = yaml.safe_load(text) or {}
+    elif suffix == ".json":
+        raw = json.loads(text)
+    elif suffix == ".m":
+        raw = parse_legacy_matlab_config(text)
+    else:
+        raise ValueError(
+            f"Unsupported config format {suffix!r}. Supported extensions: .yaml, .yml, .json, .m"
+        )
+
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected top-level mapping in config file {path}, got {type(raw).__name__}.")
+
+    return DeepVerseConfig.model_validate(normalize_legacy_dict(raw))
+
+
+def save_config(config: DeepVerseConfig, path: str | Path) -> Path:
+    """Serialize a DeepVerseConfig to YAML or JSON."""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    suffix = out_path.suffix.lower()
+    payload = config.model_dump(mode="json")
+
+    if suffix in (".yaml", ".yml"):
+        out_path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+    elif suffix == ".json":
+        out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    else:
+        raise ValueError(
+            f"Unsupported save format {suffix!r}. Supported extensions: .yaml, .yml, .json"
+        )
+    return out_path

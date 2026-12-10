@@ -1,0 +1,343 @@
+"""Vectorized, non-mutating multipath representation for DeepVerse v2.
+
+Key improvements over DeepVerse v1 ``wireless/Paths.py``:
+1. Fixes Bug #1: ``wavelength = SPEED_OF_LIGHT / carrier_freq`` (was inverted).
+2. Fixes Bug #3 structurally: all filtering (FoV, delay cutoff ``tau < T_chirp``,
+   power pruning, top-K) returns a new consistently masked ``Paths`` object so
+   array responses and waveform samples always share the exact same path set.
+3. Non-mutating transformations: ``apply_antennas()`` returns a new ``Paths``
+   object, leaving the raw global-frame ray-traced paths intact for rapid
+   multi-antenna / multi-orientation sweeps without reloading ``.mat`` files.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Mapping
+
+import numpy as np
+
+from .constants import SPEED_OF_LIGHT, db_to_linear
+
+if TYPE_CHECKING:
+    from .antenna import Antenna
+
+
+@dataclass(frozen=True)
+class Paths:
+    """Vectorized container for ``P`` ray-traced propagation paths.
+
+    All angles and phases are stored in **radians**, delays in **seconds**,
+    powers in **linear Watts**, and Doppler velocities/accelerations in
+    **m/s** and **m/s^2** (rate of change of total propagation path length).
+    """
+
+    power: np.ndarray  # (P,) linear Watts
+    phase: np.ndarray  # (P,) radians
+    toa: np.ndarray  # (P,) seconds
+    dod_theta: np.ndarray  # (P,) radians (zenith)
+    dod_phi: np.ndarray  # (P,) radians (azimuth)
+    doa_theta: np.ndarray  # (P,) radians (zenith)
+    doa_phi: np.ndarray  # (P,) radians (azimuth)
+    carrier_freq: float  # Hz
+    doppler_vel: np.ndarray | None = None  # (P,) m/s
+    doppler_acc: np.ndarray | None = None  # (P,) m/s^2
+    los: np.ndarray | None = None  # (P,) int/bool LoS indicator
+    antenna_applied: bool = False
+
+    def __post_init__(self) -> None:
+        if self.carrier_freq <= 0:
+            raise ValueError(f"carrier_freq must be > 0 Hz, got {self.carrier_freq}.")
+
+        power = np.asarray(self.power, dtype=np.float64).reshape(-1)
+        n = power.shape[0]
+        phase = np.asarray(self.phase, dtype=np.float64).reshape(-1)
+        toa = np.asarray(self.toa, dtype=np.float64).reshape(-1)
+        dod_theta = np.asarray(self.dod_theta, dtype=np.float64).reshape(-1)
+        dod_phi = np.asarray(self.dod_phi, dtype=np.float64).reshape(-1)
+        doa_theta = np.asarray(self.doa_theta, dtype=np.float64).reshape(-1)
+        doa_phi = np.asarray(self.doa_phi, dtype=np.float64).reshape(-1)
+
+        for name, arr in (
+            ("phase", phase),
+            ("toa", toa),
+            ("dod_theta", dod_theta),
+            ("dod_phi", dod_phi),
+            ("doa_theta", doa_theta),
+            ("doa_phi", doa_phi),
+        ):
+            if arr.shape[0] != n:
+                raise ValueError(
+                    f"Path attribute '{name}' has length {arr.shape[0]}, expected {n}."
+                )
+
+        if self.doppler_vel is None:
+            doppler_vel = np.zeros(n, dtype=np.float64)
+        else:
+            doppler_vel = np.asarray(self.doppler_vel, dtype=np.float64).reshape(-1)
+            if doppler_vel.shape[0] != n:
+                raise ValueError(
+                    f"doppler_vel has length {doppler_vel.shape[0]}, expected {n}."
+                )
+
+        if self.doppler_acc is None:
+            doppler_acc = np.zeros(n, dtype=np.float64)
+        else:
+            doppler_acc = np.asarray(self.doppler_acc, dtype=np.float64).reshape(-1)
+            if doppler_acc.shape[0] != n:
+                raise ValueError(
+                    f"doppler_acc has length {doppler_acc.shape[0]}, expected {n}."
+                )
+
+        if self.los is None:
+            los = None
+        else:
+            los = np.asarray(self.los).reshape(-1)
+            if los.shape[0] != n:
+                raise ValueError(f"los has length {los.shape[0]}, expected {n}.")
+
+        object.__setattr__(self, "power", power)
+        object.__setattr__(self, "phase", phase)
+        object.__setattr__(self, "toa", toa)
+        object.__setattr__(self, "dod_theta", dod_theta)
+        object.__setattr__(self, "dod_phi", dod_phi)
+        object.__setattr__(self, "doa_theta", doa_theta)
+        object.__setattr__(self, "doa_phi", doa_phi)
+        object.__setattr__(self, "doppler_vel", doppler_vel)
+        object.__setattr__(self, "doppler_acc", doppler_acc)
+        object.__setattr__(self, "los", los)
+        object.__setattr__(self, "carrier_freq", float(self.carrier_freq))
+
+    @classmethod
+    def from_v1_dict(
+        cls,
+        path_dict: Mapping[str, Any],
+        carrier_freq: float,
+        max_num_paths: int | None = None,
+    ) -> Paths:
+        """Construct ``Paths`` from a DeepVerse v1 ``RayTracingLoader`` path dictionary.
+
+        In DeepVerse v1 dicts, ``phase``, ``DoD_*``, and ``DoA_*`` are stored in **degrees**
+        and ``power`` is already converted to linear Watts.
+        """
+        power = np.asarray(path_dict["power"], dtype=np.float64).reshape(-1)
+        limit = len(power) if max_num_paths is None else min(int(max_num_paths), len(power))
+
+        dop_vel = path_dict.get("Doppler_vel")
+        dop_acc = path_dict.get("Doppler_acc")
+        los = path_dict.get("LoS")
+
+        return cls(
+            power=power[:limit],
+            phase=np.radians(np.asarray(path_dict["phase"], dtype=np.float64).reshape(-1)[:limit]),
+            toa=np.asarray(path_dict["ToA"], dtype=np.float64).reshape(-1)[:limit],
+            dod_theta=np.radians(
+                np.asarray(path_dict["DoD_theta"], dtype=np.float64).reshape(-1)[:limit]
+            ),
+            dod_phi=np.radians(
+                np.asarray(path_dict["DoD_phi"], dtype=np.float64).reshape(-1)[:limit]
+            ),
+            doa_theta=np.radians(
+                np.asarray(path_dict["DoA_theta"], dtype=np.float64).reshape(-1)[:limit]
+            ),
+            doa_phi=np.radians(
+                np.asarray(path_dict["DoA_phi"], dtype=np.float64).reshape(-1)[:limit]
+            ),
+            carrier_freq=carrier_freq,
+            doppler_vel=(
+                None
+                if dop_vel is None
+                else np.asarray(dop_vel, dtype=np.float64).reshape(-1)[:limit]
+            ),
+            doppler_acc=(
+                None
+                if dop_acc is None
+                else np.asarray(dop_acc, dtype=np.float64).reshape(-1)[:limit]
+            ),
+            los=None if los is None else np.asarray(los).reshape(-1)[:limit],
+            antenna_applied=False,
+        )
+
+    @property
+    def num_paths(self) -> int:
+        """Number of propagation paths ``P``."""
+        return int(self.power.shape[0])
+
+    @property
+    def wavelength(self) -> float:
+        """Carrier wavelength in meters: ``lambda = c / f_0``."""
+        return SPEED_OF_LIGHT / self.carrier_freq
+
+    def with_carrier_freq(self, carrier_freq: float) -> Paths:
+        """Return a copy of these paths evaluated at a new carrier frequency ``f_0`` (Hz)."""
+        return Paths(
+            power=self.power.copy(),
+            phase=self.phase.copy(),
+            toa=self.toa.copy(),
+            dod_theta=self.dod_theta.copy(),
+            dod_phi=self.dod_phi.copy(),
+            doa_theta=self.doa_theta.copy(),
+            doa_phi=self.doa_phi.copy(),
+            carrier_freq=carrier_freq,
+            doppler_vel=self.doppler_vel.copy(),
+            doppler_acc=self.doppler_acc.copy(),
+            los=None if self.los is None else self.los.copy(),
+            antenna_applied=self.antenna_applied,
+        )
+
+    def filter_mask(self, mask: np.ndarray) -> Paths:
+        """Return a new ``Paths`` retaining only entries where ``mask`` is True."""
+        bool_mask = np.asarray(mask, dtype=bool).reshape(-1)
+        if bool_mask.shape[0] != self.num_paths:
+            raise ValueError(
+                f"Filter mask length ({bool_mask.shape[0]}) does not match num_paths ({self.num_paths})."
+            )
+        return Paths(
+            power=self.power[bool_mask].copy(),
+            phase=self.phase[bool_mask].copy(),
+            toa=self.toa[bool_mask].copy(),
+            dod_theta=self.dod_theta[bool_mask].copy(),
+            dod_phi=self.dod_phi[bool_mask].copy(),
+            doa_theta=self.doa_theta[bool_mask].copy(),
+            doa_phi=self.doa_phi[bool_mask].copy(),
+            carrier_freq=self.carrier_freq,
+            doppler_vel=self.doppler_vel[bool_mask].copy(),
+            doppler_acc=self.doppler_acc[bool_mask].copy(),
+            los=None if self.los is None else self.los[bool_mask].copy(),
+            antenna_applied=self.antenna_applied,
+        )
+
+    def filter_delay(self, max_toa: float, min_toa: float = 0.0) -> Paths:
+        """Return a new ``Paths`` keeping paths with ``min_toa <= toa < max_toa``."""
+        mask = (self.toa >= min_toa) & (self.toa < max_toa)
+        return self.filter_mask(mask)
+
+    def prune_by_power(self, min_rel_db: float) -> Paths:
+        """Keep only paths within ``min_rel_db`` (<= 0 dB) of the strongest path."""
+        if min_rel_db > 0.0:
+            raise ValueError(f"min_rel_db must be <= 0.0 dB, got {min_rel_db}.")
+        if self.num_paths == 0:
+            return self
+        peak_power = float(np.max(self.power))
+        if peak_power <= 0.0:
+            return self.filter_mask(np.zeros(self.num_paths, dtype=bool))
+        threshold = peak_power * float(db_to_linear(min_rel_db))
+        return self.filter_mask(self.power >= threshold)
+
+    def top_k(self, k: int) -> Paths:
+        """Return a new ``Paths`` keeping the ``k`` strongest paths sorted by descending power."""
+        if k < 0:
+            raise ValueError(f"k must be >= 0, got {k}.")
+        if self.num_paths <= k:
+            return self
+        if k == 0:
+            return self.filter_mask(np.zeros(self.num_paths, dtype=bool))
+        idx = np.argpartition(self.power, -k)[-k:]
+        idx = idx[np.argsort(self.power[idx])[::-1]]
+        return Paths(
+            power=self.power[idx].copy(),
+            phase=self.phase[idx].copy(),
+            toa=self.toa[idx].copy(),
+            dod_theta=self.dod_theta[idx].copy(),
+            dod_phi=self.dod_phi[idx].copy(),
+            doa_theta=self.doa_theta[idx].copy(),
+            doa_phi=self.doa_phi[idx].copy(),
+            carrier_freq=self.carrier_freq,
+            doppler_vel=self.doppler_vel[idx].copy(),
+            doppler_acc=self.doppler_acc[idx].copy(),
+            los=None if self.los is None else self.los[idx].copy(),
+            antenna_applied=self.antenna_applied,
+        )
+
+    def cir(
+        self,
+        doppler_shift: bool = False,
+        time_offset: float | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Compute complex path amplitudes ``a`` and delays ``toa``.
+
+        Parameters
+        ----------
+        doppler_shift : bool
+            If True, applies Doppler phase shift using the exact wavelength ``lambda = c / f_0``.
+        time_offset : float | None
+            Evaluation time ``t`` (seconds) for Doppler phase. When ``None`` (default),
+            uses ``t = self.toa`` for compatibility with snapshot OFDM channel evaluation.
+        """
+        a = np.sqrt(np.maximum(self.power, 0.0)) * np.exp(1j * self.phase)
+        if doppler_shift and self.num_paths > 0:
+            a = self.apply_doppler(a, time_offset=time_offset)
+        return a, self.toa
+
+    def apply_doppler(
+        self,
+        amplitudes: np.ndarray,
+        time_offset: float | None = None,
+    ) -> np.ndarray:
+        """Apply Doppler phase shift ``exp(-j * 2*pi * t * (v_d + 0.5 * a_d * t) / lambda)``."""
+        t = self.toa if time_offset is None else float(time_offset)
+        delta_dist = t * (self.doppler_vel + 0.5 * t * self.doppler_acc)
+        doppler_phase = -2.0 * np.pi * delta_dist / self.wavelength
+        return np.asarray(amplitudes, dtype=np.complex128) * np.exp(1j * doppler_phase)
+
+    def apply_antennas(
+        self,
+        tx_antenna: Antenna,
+        rx_antenna: Antenna,
+        *,
+        apply_fov: bool = True,
+        apply_pattern: bool = True,
+    ) -> Paths:
+        """Return a **new** ``Paths`` transformed into the Tx and Rx local antenna frames.
+
+        Because this method is non-mutating, you can retain the raw global-frame ``Paths``
+        and rapidly compare multiple antenna orientations, FoVs, or radiation patterns
+        without re-reading ray-tracing files from disk.
+
+        Raises
+        ------
+        RuntimeError
+            If called on a ``Paths`` instance that already has antenna transformations applied.
+        """
+        if self.antenna_applied:
+            raise RuntimeError(
+                "Antennas have already been applied to this Paths instance. "
+                "Keep the raw global-frame Paths object to evaluate multiple antenna setups."
+            )
+
+        dod_theta_lcs, dod_phi_lcs = tx_antenna.apply_rotation(self.dod_theta, self.dod_phi)
+        doa_theta_lcs, doa_phi_lcs = rx_antenna.apply_rotation(self.doa_theta, self.doa_phi)
+
+        if apply_fov:
+            in_tx = tx_antenna.is_in_fov(dod_theta_lcs, dod_phi_lcs)
+            in_rx = rx_antenna.is_in_fov(doa_theta_lcs, doa_phi_lcs)
+            mask = in_tx & in_rx
+        else:
+            mask = np.ones(self.num_paths, dtype=bool)
+
+        dod_theta_f = dod_theta_lcs[mask]
+        dod_phi_f = dod_phi_lcs[mask]
+        doa_theta_f = doa_theta_lcs[mask]
+        doa_phi_f = doa_phi_lcs[mask]
+        power_f = self.power[mask].copy()
+
+        if apply_pattern and power_f.size > 0:
+            g_tx = tx_antenna.element_pattern_gain(dod_theta_f, dod_phi_f)
+            g_rx = rx_antenna.element_pattern_gain(doa_theta_f, doa_phi_f)
+            # element_pattern_gain returns field amplitude gain; power scales by |g|^2
+            power_f = power_f * (np.abs(g_tx) ** 2) * (np.abs(g_rx) ** 2)
+
+        return Paths(
+            power=power_f,
+            phase=self.phase[mask].copy(),
+            toa=self.toa[mask].copy(),
+            dod_theta=dod_theta_f,
+            dod_phi=dod_phi_f,
+            doa_theta=doa_theta_f,
+            doa_phi=doa_phi_f,
+            carrier_freq=self.carrier_freq,
+            doppler_vel=self.doppler_vel[mask].copy(),
+            doppler_acc=self.doppler_acc[mask].copy(),
+            los=None if self.los is None else self.los[mask].copy(),
+            antenna_applied=True,
+        )
