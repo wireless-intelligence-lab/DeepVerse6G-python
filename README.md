@@ -36,6 +36,7 @@ pip install "DeepVerse[io]"
 ```bash
 pip install "DeepVerse[gpu,io]"
 ```
+> Pass `device="cpu", backend="torch"` to use multi-threaded PyTorch CPU synthesis (by default `device="cpu", backend="auto"` uses lightweight NumPy CPU without importing PyTorch).
 
 ### 4. Developer / Editable Install from Source
 ```bash
@@ -56,16 +57,18 @@ import deepverse as dv
 
 # Instant lazy open (<10 ms, zero eager compute) — works on raw .mat folders,
 # YAML/JSON/legacy config.m files, OR pre-exported sharded datasets:
-ds = dv.open("scenarios/DT31", radar="TI_AWR2243_SIMO", device="auto")
+with dv.open("scenarios/DT31", radar="TI_AWR2243_SIMO", comm="DEEPSENSE_60GHZ_16X4", device="auto") as ds:
+    print(ds.summary())
 
-# Zero tx/rx boilerplate (defaults to monostatic BS 0 & UE 0):
-cube = ds.radar[100]          # (4, 1, 256, 250) complex FMCW IF cube
-ra   = ds.range_angle[100]    # (256, 64) Range-Angle power map
-rd   = ds.range_doppler[100]  # (256, 250) Range-Doppler power map
-H    = ds.comm[100]           # (N_rx, N_tx, K) OFDM MIMO channel
-beam = ds.best_beam[100]      # phase-invariant optimal beam index
-pts  = ds.lidar[100]          # (N_pts, 3+) LiDAR point cloud (pure NumPy)
-mob  = ds.mobility[100]       # moving object states at scene 100
+    # Zero tx/rx boilerplate (defaults to monostatic BS 0 & UE 0):
+    cube = ds.radar[100]          # (4, 1, 256, 250) complex FMCW IF cube
+    ra   = ds.range_angle[100]    # (256, 64) Range-Angle power map
+    rd   = ds.range_doppler[100]  # (256, 250) Range-Doppler power map
+    axes = ds.radar_axes()        # {'range_m', 'velocity_mps', 'angle_deg'} auto-bound to phase_sign
+    H    = ds.comm[100]           # (1, 16, 512) 60 GHz 16x4 elevation-combined OFDM channel
+    beam = ds.best_beam[100]      # phase-invariant optimal beam index
+    pts  = ds.lidar[100]          # (N_pts, 3+) LiDAR point cloud (pure NumPy)
+    mob  = ds.mobility[100]       # moving object states at scene 100
 ```
 
 ### Soft In-Code Configuration → Hard Saved `config.yaml`
@@ -73,7 +76,7 @@ mob  = ds.mobility[100]       # moving object states at scene 100
 ds = (
     dv.open("scenarios/DT31", device="auto")
     .with_radar("TI_AWR2243_SIMO", rotation=(0, 0, -90), enable_noise=True)
-    .with_comm(bs_antenna={"shape": (16, 4), "elevation_combining_weights": [0.5, 0.5, 0.5, 0.5]})
+    .with_comm("DEEPSENSE_60GHZ_16X4")
     .with_codebook(dv.DFTCodebook(num_antennas=16, num_beams=64))
     .with_dsp(n_angle_fft=64, mti=True)
 )
@@ -85,6 +88,7 @@ ds.save_config()
 ### One-Line Sharded Export & Zero-Compute Reload
 ```python
 # Synthesize all scenes once into resumable sliceable shards (500 scenes/shard):
+# Co-exported modalities share radar/comm synthesis automatically (computed once per scene):
 ds.export("exports/dt31_awr2243", modalities=["range_angle", "best_beam"], shard_size=500)
 # Or export a single modality:
 ds.radar.export("exports/dt31_radar_iq", shard_size=500)
@@ -96,18 +100,18 @@ ds_fast = dv.open("exports/dt31_awr2243")
 ### Rapid Antenna / Parameter Sweeps (Zero `.mat` Reloads)
 ```python
 sub = ds[0:200].cache_paths()  # Pin raw global-frame Paths in RAM once
-for rot, view in sub.sweep("radar.rx_antenna.rotation", [(0, 0, -45), (0, 0, -90)]):
-    ra_maps = view.range_angle.compute()
+for rot, view in sub.sweep("radar.rotation", [(0, 0, -45), (0, 0, -90)]):
+    ra_maps = view.range_angle.compute(max_mem_gb=4.0)
 ```
 
 ### Leak-Free Splits, Sequence Windowing & PyTorch `DataLoader`
 ```python
-# Contiguous temporal split with 10-frame buffer gap (prevents adjacent-frame leakage):
+# Contiguous temporal split with 10-frame buffer gap (or strategy="episode" on scene gaps):
 train, val, test = ds_fast.split((0.7, 0.15, 0.15), strategy="temporal", gap=10)
 
 # Gap-aware sequence windows (past 5 Range-Angle maps -> next-frame best beam):
 seq = train.window(history=5, horizon=1, inputs=["range_angle"], targets=["best_beam"])
-loader = seq.dataloader(batch_size=32, shuffle=True, num_workers=0)
+loader = seq.dataloader(batch_size=32, shuffle=True, num_workers=2)
 
 for batch in loader:
     x_ra, y_beam = batch["range_angle"], batch["best_beam"]  # (32, 5, 256, 64), (32,)

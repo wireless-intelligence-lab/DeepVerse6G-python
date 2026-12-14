@@ -367,3 +367,9 @@ class Paths:
             los=None if self.los is None else self.los[mask].copy(),
             antenna_applied=True,
         )
+
+    def __repr__(self) -> str:
+        return (
+            f"Paths(num_paths={self.num_paths}, f_0={self.carrier_freq/1e9:.3g} GHz, "
+            f"antenna_applied={self.antenna_applied})"
+        )

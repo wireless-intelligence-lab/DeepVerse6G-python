@@ -6,16 +6,26 @@ import ast
 import copy
 import json
 import re
+import warnings
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from .schema import DeepVerseConfig
+from .schema import (
+    AntennaConfig,
+    CommConfig,
+    DeepVerseConfig,
+    FMCWConfig,
+    OFDMConfig,
+    RadarConfig,
+    RFImpairmentsConfig,
+    SensorConfig,
+)
 
 _MATLAB_ASSIGN_RE = re.compile(r"^dv\.([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*=\s*(.*?)\s*;?\s*$")
 _MATLAB_RANGE_RE = re.compile(
-    r"^\[\s*(-?\d+)\s*:\s*(-?\d+)(?:\s*:\s*(-?\d+))?\s*\]$"
+    r"^\[?\s*(-?\d+)\s*:\s*(-?\d+)(?:\s*:\s*(-?\d+))?\s*\]?$"
 )
 
 
@@ -58,14 +68,50 @@ def _parse_matlab_value(raw_expr: str) -> Any:
     if len(expr) >= 3 and expr[0] in ("r", "R") and expr[1] in ("'", '"') and expr[-1] == expr[1]:
         return expr[2:-1]
 
+    # Handle plain MATLAB single- or double-quoted strings (backslashes are literal in MATLAB, e.g. Windows paths)
+    if len(expr) >= 2 and expr[0] in ("'", '"') and expr[-1] == expr[0]:
+        q = expr[0]
+        inner = expr[1:-1]
+        # Only treat as a single string literal if no unescaped matching quote appears inside
+        if q == "'" and "'" not in inner.replace("''", ""):
+            return inner.replace("''", "'")
+        if q == '"' and '"' not in inner.replace('""', ""):
+            return inner.replace('""', '"')
+
     # Map MATLAB booleans to Python literals (outside quotes)
     if expr == "true":
         return True
     if expr == "false":
         return False
 
+    # Handle flat MATLAB array literals: [16 4], [0 0 -90], [true false], [true, false]
+    if expr.startswith("[") and expr.endswith("]") and "[" not in expr[1:-1] and "]" not in expr[1:-1]:
+        inner = expr[1:-1].strip()
+        if not inner:
+            return None
+        # Tokenize on commas and/or whitespace outside quotes
+        tokens = [t for t in re.split(r"[\s,]+", inner) if t]
+        parsed_items: list[Any] = []
+        ok = True
+        for tok in tokens:
+            if tok == "true":
+                parsed_items.append(True)
+            elif tok == "false":
+                parsed_items.append(False)
+            else:
+                try:
+                    parsed_items.append(ast.literal_eval(tok))
+                except (SyntaxError, ValueError):
+                    ok = False
+                    break
+        if ok:
+            return parsed_items
+
+    # Normalize standalone MATLAB booleans inside nested Python literals
+    norm_expr = re.sub(r"\btrue\b", "True", expr)
+    norm_expr = re.sub(r"\bfalse\b", "False", norm_expr)
     try:
-        return ast.literal_eval(expr)
+        return ast.literal_eval(norm_expr)
     except (SyntaxError, ValueError) as exc:
         raise ValueError(f"Could not safely parse MATLAB value expression: {expr!r}") from exc
 
@@ -141,7 +187,12 @@ def normalize_legacy_dict(raw: dict[str, Any]) -> dict[str, Any]:
     if "camera" in data:
         sensors.setdefault("camera", bool(data.pop("camera")))
     if "camera_id" in data:
-        sensors.setdefault("camera_ids", data.pop("camera_id"))
+        cam_ids = data.pop("camera_id")
+        if isinstance(cam_ids, int):
+            cam_ids = [cam_ids]
+        sensors.setdefault("camera_ids", cam_ids)
+    if "camera_ids" in sensors and isinstance(sensors["camera_ids"], int):
+        sensors["camera_ids"] = [sensors["camera_ids"]]
     if "lidar" in data:
         sensors.setdefault("lidar", bool(data.pop("lidar")))
     if "position" in data:
@@ -178,6 +229,8 @@ def normalize_legacy_dict(raw: dict[str, Any]) -> dict[str, Any]:
                 ofdm["rx_filter"] = bool(ofdm.pop("RX_filter"))
             if rx_filter_legacy is not None and "rx_filter" not in ofdm:
                 ofdm["rx_filter"] = bool(rx_filter_legacy)
+            if "selected_subcarriers" in ofdm and isinstance(ofdm["selected_subcarriers"], int):
+                ofdm["selected_subcarriers"] = [ofdm["selected_subcarriers"]]
 
         for key in ("bs_antenna", "ue_antenna"):
             if key in comm:
@@ -198,6 +251,40 @@ def normalize_legacy_dict(raw: dict[str, Any]) -> dict[str, Any]:
         for key in ("tx_antenna", "rx_antenna"):
             if key in radar:
                 radar[key] = _normalize_antenna_dict(radar[key])
+
+    def _prune_unknown(mapping: Any, model_cls: type, prefix: str = "") -> None:
+        if isinstance(mapping, list):
+            for idx, item in enumerate(mapping):
+                _prune_unknown(item, model_cls, prefix=f"{prefix}[{idx}]")
+            return
+        if not isinstance(mapping, dict):
+            return
+        allowed = set(model_cls.model_fields.keys())
+        for k in list(mapping.keys()):
+            if k not in allowed:
+                full = f"{prefix}.{k}" if prefix else k
+                warnings.warn(
+                    f"Ignoring unknown legacy config key {full!r} (not part of DeepVerse 1.0 schema).",
+                    UserWarning,
+                    stacklevel=3,
+                )
+                mapping.pop(k)
+
+    _prune_unknown(data, DeepVerseConfig)
+    if isinstance(data.get("sensors"), dict):
+        _prune_unknown(data["sensors"], SensorConfig, "sensors")
+    if isinstance(data.get("comm"), dict):
+        _prune_unknown(data["comm"], CommConfig, "comm")
+        _prune_unknown(data["comm"].get("ofdm"), OFDMConfig, "comm.ofdm")
+        _prune_unknown(data["comm"].get("impairments"), RFImpairmentsConfig, "comm.impairments")
+        _prune_unknown(data["comm"].get("bs_antenna"), AntennaConfig, "comm.bs_antenna")
+        _prune_unknown(data["comm"].get("ue_antenna"), AntennaConfig, "comm.ue_antenna")
+    if isinstance(data.get("radar"), dict):
+        _prune_unknown(data["radar"], RadarConfig, "radar")
+        _prune_unknown(data["radar"].get("fmcw"), FMCWConfig, "radar.fmcw")
+        _prune_unknown(data["radar"].get("impairments"), RFImpairmentsConfig, "radar.impairments")
+        _prune_unknown(data["radar"].get("tx_antenna"), AntennaConfig, "radar.tx_antenna")
+        _prune_unknown(data["radar"].get("rx_antenna"), AntennaConfig, "radar.rx_antenna")
 
     return data
 

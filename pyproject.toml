@@ -41,15 +41,11 @@ gpu = [
 ]
 io = [
     "h5py>=3.9",
-    "zarr>=2.16",
 ]
 vis = [
     "matplotlib>=3.7",
+    "pillow>=10.0",
     "open3d>=0.17",
-]
-legacy = [
-    "pandas>=2.0",
-    "matplotlib>=3.7",
 ]
 dev = [
     "pytest>=7.4",
@@ -73,6 +69,9 @@ package-dir = { "" = "src" }
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["deepverse*"]
+
+[tool.setuptools.package-data]
+deepverse = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

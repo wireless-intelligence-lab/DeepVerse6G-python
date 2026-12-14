@@ -220,6 +220,7 @@ def pack_scenario(
     num_workers: int = 4,
     resume: bool = True,
     overwrite: bool = False,
+    progress: bool = True,
 ) -> Path:
     """Pack a raw per-scene ``.mat`` DeepVerse scenario into compressed CSR shards.
 
@@ -337,83 +338,104 @@ def pack_scenario(
         ],
     }
 
-    for shard_idx, start in enumerate(range(0, len(target_scenes), shard_size)):
-        shard_scenes = target_scenes[start : start + shard_size]
-        fname = f"shard_{shard_idx:04d}.{resolved_fmt}"
-        shard_file = out_path / fname
+    shard_starts = list(range(0, len(target_scenes), shard_size))
+    pbar: Any = None
+    if progress:
+        try:
+            from tqdm import tqdm
 
-        if fname in completed_shards and completed_shards[fname]["scene_ids"] == shard_scenes:
-            shard_entries.append(completed_shards[fname])
-            continue
+            pbar = tqdm(total=len(target_scenes), desc=f"Packing {catalog.scenario_name}", unit="scene")
+        except ImportError:
+            pbar = None
 
-        # Inverted scene-first loop: reads each scene's .mat files ONCE across all links!
-        per_link_items: dict[tuple[LinkType, int, int], list[LinkData]] = {
-            link: [] for link in target_links
-        }
-        if num_workers <= 1 or len(shard_scenes) == 1:
-            scene_results = [
-                reader.load_scene_links(sid, target_links, max_num_paths=max_num_paths)
-                for sid in shard_scenes
-            ]
-        else:
-            workers = int(num_workers)
-            window = max(2, 2 * workers)
-            scene_results = []
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                s_it = iter(shard_scenes)
-                pending: deque[Future[dict[tuple[LinkType, int, int], LinkData]]] = deque()
-                for _ in range(window):
-                    try:
-                        sid = next(s_it)
-                    except StopIteration:
-                        break
-                    pending.append(
-                        pool.submit(
-                            reader.load_scene_links,
-                            sid,
-                            target_links,
-                            max_num_paths=max_num_paths,
-                        )
+    try:
+        for shard_idx, start in enumerate(shard_starts):
+            shard_scenes = target_scenes[start : start + shard_size]
+            fname = f"shard_{shard_idx:04d}.{resolved_fmt}"
+            shard_file = out_path / fname
+
+            if fname in completed_shards and completed_shards[fname]["scene_ids"] == shard_scenes:
+                shard_entries.append(completed_shards[fname])
+                if pbar is not None:
+                    pbar.update(len(shard_scenes))
+                continue
+
+            # Inverted scene-first loop: reads each scene's .mat files ONCE across all links!
+            per_link_items: dict[tuple[LinkType, int, int], list[LinkData]] = {
+                link: [] for link in target_links
+            }
+            if num_workers <= 1 or len(shard_scenes) == 1:
+                scene_results = []
+                for sid in shard_scenes:
+                    scene_results.append(
+                        reader.load_scene_links(sid, target_links, max_num_paths=max_num_paths)
                     )
-                while pending:
-                    fut = pending.popleft()
-                    try:
-                        nxt = next(s_it)
+                    if pbar is not None:
+                        pbar.update(1)
+            else:
+                workers = int(num_workers)
+                window = max(2, 2 * workers)
+                scene_results = []
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    s_it = iter(shard_scenes)
+                    pending: deque[Future[dict[tuple[LinkType, int, int], LinkData]]] = deque()
+                    for _ in range(window):
+                        try:
+                            sid = next(s_it)
+                        except StopIteration:
+                            break
                         pending.append(
                             pool.submit(
                                 reader.load_scene_links,
-                                nxt,
+                                sid,
                                 target_links,
                                 max_num_paths=max_num_paths,
                             )
                         )
-                    except StopIteration:
-                        pass
-                    scene_results.append(fut.result())
+                    while pending:
+                        fut = pending.popleft()
+                        try:
+                            nxt = next(s_it)
+                            pending.append(
+                                pool.submit(
+                                    reader.load_scene_links,
+                                    nxt,
+                                    target_links,
+                                    max_num_paths=max_num_paths,
+                                )
+                            )
+                        except StopIteration:
+                            pass
+                        scene_results.append(fut.result())
+                        if pbar is not None:
+                            pbar.update(1)
 
-        for scene_map in scene_results:
-            for link in target_links:
-                per_link_items[link].append(scene_map[link])
+            for scene_map in scene_results:
+                for link in target_links:
+                    per_link_items[link].append(scene_map[link])
 
-        link_payloads: dict[str, dict[str, np.ndarray]] = {
-            _link_key(lt, tx, rx): _pack_link_arrays(per_link_items[(lt, tx, rx)])
-            for lt, tx, rx in target_links
-        }
-
-        if resolved_fmt == "h5":
-            _write_shard_h5(shard_file, link_payloads, compression=compression)
-        else:
-            _write_shard_npz(shard_file, link_payloads)
-
-        shard_entries.append(
-            {
-                "filename": fname,
-                "scene_ids": shard_scenes,
-                "num_scenes": len(shard_scenes),
+            link_payloads: dict[str, dict[str, np.ndarray]] = {
+                _link_key(lt, tx, rx): _pack_link_arrays(per_link_items[(lt, tx, rx)])
+                for lt, tx, rx in target_links
             }
-        )
-        # Update manifest after each shard so interruptions resume cleanly
-        _atomic_write_json(manifest_path, {**manifest_base, "shards": shard_entries})
+
+            if resolved_fmt == "h5":
+                _write_shard_h5(shard_file, link_payloads, compression=compression)
+            else:
+                _write_shard_npz(shard_file, link_payloads)
+
+            shard_entries.append(
+                {
+                    "filename": fname,
+                    "scene_ids": shard_scenes,
+                    "num_scenes": len(shard_scenes),
+                }
+            )
+            # Update manifest after each shard so interruptions resume cleanly
+            _atomic_write_json(manifest_path, {**manifest_base, "shards": shard_entries})
+    finally:
+        if pbar is not None:
+            pbar.close()
 
     _atomic_write_json(manifest_path, {**manifest_base, "shards": shard_entries})
     return out_path

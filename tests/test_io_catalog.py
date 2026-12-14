@@ -141,7 +141,7 @@ def test_catalog_discovery_json_cache_and_zero_config(tmp_path: Path) -> None:
     cfg = build_default_config(catalog)
     assert cfg.scenario == "MiniDT31"
     assert cfg.basestations == [1]
-    assert cfg.scenes == [0, 1, 2, 3, 4]
+    assert cfg.scenes is None  # Compact default (auto-discovers all scenes on load)
     assert cfg.radar.enable is True
     assert cfg.comm.enable is True
     assert cfg.sensors.camera is True

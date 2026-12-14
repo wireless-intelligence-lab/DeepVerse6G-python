@@ -64,6 +64,44 @@ def compute_leak_free_splits(
     return splits
 
 
+def compute_episode_splits(
+    scene_ids: Sequence[int],
+    ratios: tuple[float, ...] = (0.7, 0.15, 0.15),
+    *,
+    max_scene_step: int = 1,
+) -> list[list[int]]:
+    """Partition positional indices into splits along contiguous episode boundaries.
+
+    Detects episodes wherever ``scene_ids[k+1] - scene_ids[k] > max_scene_step`` (or <= 0)
+    and assigns whole episodes to splits in order without breaking an episode across splits.
+    """
+    n = len(scene_ids)
+    if len(ratios) < 2 or any(r <= 0 for r in ratios):
+        raise ValueError(f"ratios must contain >= 2 positive weights, got {ratios}.")
+    if n == 0:
+        raise ValueError("Cannot split an empty dataset.")
+
+    episodes: list[list[int]] = []
+    cur: list[int] = [0]
+    for i in range(1, n):
+        diff = int(scene_ids[i]) - int(scene_ids[i - 1])
+        if diff <= 0 or diff > max_scene_step:
+            episodes.append(cur)
+            cur = [i]
+        else:
+            cur.append(i)
+    episodes.append(cur)
+
+    if len(episodes) < len(ratios):
+        raise ValueError(
+            f"Found only {len(episodes)} contiguous episode(s), fewer than {len(ratios)} requested splits. "
+            "Use strategy='temporal' with a gap buffer to split within a single continuous sequence."
+        )
+
+    ep_groups = compute_leak_free_splits(len(episodes), ratios=ratios, gap=0)
+    return [[idx for ep_i in grp for idx in episodes[ep_i]] for grp in ep_groups]
+
+
 class WindowedDataset:
     """Lazy, gap-aware sequence window view over a ``Dataset`` with bounded frame caching.
 
@@ -150,6 +188,13 @@ class WindowedDataset:
 
     def __len__(self) -> int:
         return len(self._valid_starts)
+
+    def __repr__(self) -> str:
+        return (
+            f"WindowedDataset(windows={len(self)}, history={self.history}, "
+            f"horizon={self.horizon}, stride={self.stride}, "
+            f"inputs={self.inputs}, targets={self.targets})"
+        )
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
         if idx < 0:

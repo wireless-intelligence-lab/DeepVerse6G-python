@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import threading
+import warnings
 from collections import OrderedDict
 from pathlib import Path
 from threading import Lock
@@ -29,7 +30,7 @@ from typing import Any, Callable, Iterator, Literal, Sequence
 
 import numpy as np
 
-from ..comm import Codebook, DFTCodebook, MeasuredPatternCodebook, OFDMChannel
+from ..comm import Codebook, DFTCodebook, MeasuredPatternCodebook, OFDMChannel, get_comm_preset
 from ..config import (
     AntennaConfig,
     CommConfig,
@@ -51,12 +52,20 @@ from ..physics.backend import require_torch
 from ..radar import (
     FMCWWaveform,
     RadarChannel,
+    angle_axis_deg,
     get_radar_preset,
     range_angle_map,
+    range_axis_m,
     range_doppler_map,
+    velocity_axis_mps,
 )
 from ..sensors import CameraLoader, LiDARLoader, MobilityLoader
-from .torch_adapter import WindowedDataset, compute_leak_free_splits, make_torch_dataset
+from .torch_adapter import (
+    WindowedDataset,
+    compute_episode_splits,
+    compute_leak_free_splits,
+    make_torch_dataset,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -92,7 +101,21 @@ _RD_DSP_KEYS = frozenset(
     }
 )
 _VALID_DSP_OPTIONS = _RA_DSP_KEYS | _RD_DSP_KEYS
-_UNEXPORTABLE_MODALITIES = frozenset({"lidar", "mobility", "paths"})
+_UNEXPORTABLE_MODALITIES = frozenset({"lidar", "mobility", "paths", "comm_paths"})
+_SCENE_MODALITIES = (
+    "radar",
+    "range_angle",
+    "range_doppler",
+    "comm",
+    "comm_bs",
+    "beam_powers",
+    "best_beam",
+    "paths",
+    "comm_paths",
+    "camera",
+    "lidar",
+    "mobility",
+)
 
 
 def _has_h5py() -> bool:
@@ -364,6 +387,7 @@ class ModalityView:
         compression: str | None = "lzf",
         resume: bool = True,
         overwrite: bool = False,
+        progress: bool = True,
     ) -> Path:
         """Export all scenes of this modality in one line as resumable sharded ``.h5``/``.npz``."""
         return self._dataset.export(
@@ -374,6 +398,13 @@ class ModalityView:
             compression=compression,
             resume=resume,
             overwrite=overwrite,
+            progress=progress,
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"ModalityView(modality={self.modality!r}, scenario={self._dataset.scenario_name!r}, "
+            f"scenes={len(self)})"
         )
 
 
@@ -418,6 +449,10 @@ class SceneView:
         return self._dataset.get_modality_item("paths", self._pos_idx)
 
     @property
+    def comm_paths(self) -> Paths:
+        return self._dataset.get_modality_item("comm_paths", self._pos_idx)
+
+    @property
     def camera(self) -> np.ndarray:
         return self._dataset.get_modality_item("camera", self._pos_idx)
 
@@ -428,6 +463,18 @@ class SceneView:
     @property
     def mobility(self) -> Any:
         return self._dataset.get_modality_item("mobility", self._pos_idx)
+
+    def keys(self) -> tuple[str, ...]:
+        """Return all valid modality names accessible on this ``SceneView``."""
+        return _SCENE_MODALITIES
+
+    def __contains__(self, modality: object) -> bool:
+        return isinstance(modality, str) and modality in _SCENE_MODALITIES
+
+    def __getitem__(self, modality: str) -> Any:
+        if not isinstance(modality, str):
+            raise TypeError(f"SceneView key must be a modality string, got {type(modality).__name__}.")
+        return self._dataset.get_modality_item(modality, self._pos_idx)
 
     def __repr__(self) -> str:
         return f"SceneView(scenario={self._dataset.scenario_name!r}, scene_id={self.scene_id})"
@@ -459,13 +506,16 @@ class Dataset:
         backend: BackendName = "auto",
         dtype: DTypeName = "complex64",
         cache_dir: str | Path | None = None,
+        owns_handles: bool = True,
     ) -> None:
         self._config = config.model_copy(deep=True)
         self._scenario_root = scenario_root
         self._catalog = catalog
         self._path_store = path_store
         self._exported_reader = exported_reader
+        self._owns_handles: bool = bool(owns_handles)
         self._scene_ids: list[int] = [int(s) for s in scene_ids]
+        self._scene_id_to_pos: dict[int, int] = {sid: i for i, sid in enumerate(self._scene_ids)}
         # Map global scene_id -> catalog file index so split/sliced views NEVER leak camera/LiDAR frames!
         self._scene_id_to_catalog_idx: dict[int, int] = (
             {int(sid): i for i, sid in enumerate(catalog.scene_ids)}
@@ -500,6 +550,7 @@ class Dataset:
         self._cached_default_codebook: Codebook | None = None
         self._cached_recipe_hash: str | None = None
         self._warned_freq_mismatch: bool = False
+        self._warned_uncacheable: bool = False
 
     def __getstate__(self) -> dict[str, Any]:
         """Strip non-picklable runtime channels/caches so Windows spawn DataLoader works."""
@@ -520,7 +571,7 @@ class Dataset:
         source: str | Path | DeepVerseConfig,
         *,
         radar: str | RadarConfig | dict[str, Any] | None = None,
-        comm: CommConfig | dict[str, Any] | None = None,
+        comm: str | CommConfig | dict[str, Any] | None = None,
         codebook: Codebook | None = None,
         bs: int = 0,
         ue: int = 0,
@@ -763,6 +814,10 @@ class Dataset:
         return ModalityView(self, "paths")
 
     @property
+    def comm_paths(self) -> ModalityView:
+        return ModalityView(self, "comm_paths")
+
+    @property
     def camera(self) -> ModalityView:
         return ModalityView(self, "camera")
 
@@ -773,6 +828,78 @@ class Dataset:
     @property
     def mobility(self) -> ModalityView:
         return ModalityView(self, "mobility")
+
+    def by_scene_id(self, scene_id: int) -> SceneView:
+        """Return a zero-compute ``SceneView`` for an explicit global ``scene_id``."""
+        sid = int(scene_id)
+        pos = self._scene_id_to_pos.get(sid)
+        if pos is None:
+            raise KeyError(
+                f"scene_id {sid} is not present in this Dataset view "
+                f"(available range: {self._scene_ids[0]}..{self._scene_ids[-1]})."
+                if self._scene_ids
+                else f"scene_id {sid} is not present in this empty Dataset view."
+            )
+        return SceneView(self, pos)
+
+    def radar_axes(
+        self,
+        *,
+        n_range_fft: int | None = None,
+        n_doppler_fft: int | None = None,
+        n_angle_fft: int | None = None,
+    ) -> dict[str, np.ndarray]:
+        """Return physical ``{'range_m', 'velocity_mps', 'angle_deg'}`` axes matching this dataset.
+
+        Automatically binds ``rx_antenna.phase_sign``, ``spacing``, TDM-MIMO ``effective_t_period``,
+        and any configured ``dsp_options`` so plots never suffer sign or velocity mismatches.
+        """
+        ch = self._get_radar_channel()
+        nr = n_range_fft if n_range_fft is not None else self._dsp_options.get("n_range_fft")
+        nd = n_doppler_fft if n_doppler_fft is not None else self._dsp_options.get("n_doppler_fft")
+        na = int(
+            n_angle_fft
+            if n_angle_fft is not None
+            else self._dsp_options.get("n_angle_fft", 64)
+        )
+        return {
+            "range_m": range_axis_m(ch.waveform, n_range_fft=nr),
+            "velocity_mps": velocity_axis_mps(ch.waveform, n_doppler_fft=nd),
+            "angle_deg": angle_axis_deg(
+                n_angle_fft=na,
+                spacing_lambda=ch.rx_antenna.spacing[0],
+                phase_sign=ch.rx_antenna.phase_sign,
+            ),
+        }
+
+    def summary(self) -> str:
+        """Return a concise human-readable multi-line summary of this dataset."""
+        mode = "exported" if self._exported_reader is not None else "live"
+        cf_hz = self._path_store.carrier_freq if self._path_store is not None else None
+        cf_str = f"{cf_hz/1e9:.3g} GHz" if cf_hz is not None else "n/a"
+        r_cf = self._config.radar.carrier_freq or cf_hz
+        r_cf_str = f"{r_cf/1e9:.3g} GHz" if r_cf is not None else "n/a"
+        avail_mods: list[str] = []
+        if self._exported_reader is not None:
+            avail_mods = list(self._exported_reader.modalities)
+        else:
+            if self._path_store is not None:
+                avail_mods.extend(["radar", "range_angle", "range_doppler", "comm", "best_beam", "paths", "comm_paths"])
+            if self._camera is not None and self._camera.num_sensors > 0:
+                avail_mods.append(f"camera({self._camera.num_sensors})")
+            if self._lidar is not None and self._lidar.num_sensors > 0:
+                avail_mods.append(f"lidar({self._lidar.num_sensors})")
+            if self._mobility is not None and self._mobility.available:
+                avail_mods.append("mobility")
+        lines = [
+            f"DeepVerse Dataset: {self.scenario_name} [{mode}]",
+            f"  Scenes:     {len(self)} ({self._scene_ids[0]}..{self._scene_ids[-1]})" if self._scene_ids else "  Scenes:     0",
+            f"  Links:      bs={self._bs}, ue={self._ue}, radar_link={self._radar_link}",
+            f"  Wireless:   scenario f_0={cf_str} | radar f_0={r_cf_str} ({self._config.radar.fmcw.n_samples_per_chirp}x{self._config.radar.fmcw.n_chirps})",
+            f"  Modalities: {', '.join(avail_mods) or 'none'}",
+            f"  Runtime:    device={self._device}, backend={self._backend}, dtype={self._dtype}",
+        ]
+        return "\n".join(lines)
 
     def __len__(self) -> int:
         return len(self._scene_ids)
@@ -803,8 +930,16 @@ class Dataset:
             f"device={self._device!r}, backend={self._backend!r}, mode={mode!r})"
         )
 
+    def __enter__(self) -> Dataset:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
     def close(self) -> None:
-        """Close any underlying HDF5 shard handles."""
+        """Close underlying HDF5 shard handles (no-op on borrowed derived slice/config views)."""
+        if not self._owns_handles:
+            return
         if self._exported_reader is not None:
             self._exported_reader.close()
         if isinstance(self._path_store, ShardedPathStore):
@@ -814,6 +949,7 @@ class Dataset:
     # Immutable O(1) View Modifiers & Soft->Hard Config Persistence
     # ------------------------------------------------------------------
     def _clone(self, **updates: Any) -> Dataset:
+        owns = updates.get("owns_handles", "path_store" in updates and updates["path_store"] is not self._path_store)
         return Dataset(
             config=updates.get("config", self._config),
             scenario_root=self._scenario_root,
@@ -831,6 +967,7 @@ class Dataset:
             backend=updates.get("backend", self._backend),
             dtype=updates.get("dtype", self._dtype),
             cache_dir=updates.get("cache_dir", self._cache_dir),
+            owns_handles=bool(owns),
         )
 
     def select(
@@ -909,22 +1046,26 @@ class Dataset:
 
     def with_comm(
         self,
-        config_or_dict: CommConfig | dict[str, Any] | None = None,
+        config_or_dict: str | CommConfig | dict[str, Any] | None = None,
         **overrides: Any,
     ) -> Dataset:
-        """Return a lazy view with an updated ``CommConfig``."""
+        """Return a lazy view with an updated comm preset (e.g. ``'DEEPSENSE_60GHZ_16X4'``) or ``CommConfig``."""
         self._require_live("with_comm")
-        if isinstance(config_or_dict, CommConfig):
-            data = config_or_dict.model_dump()
+        if isinstance(config_or_dict, str):
+            comm_cfg = get_comm_preset(config_or_dict, **overrides)
         else:
-            data = self._config.comm.model_dump()
-            data["enable"] = True
-            if isinstance(config_or_dict, dict):
-                data = _deep_merge_dict(data, config_or_dict)
-        if overrides:
-            data = _deep_merge_dict(data, overrides)
+            if isinstance(config_or_dict, CommConfig):
+                data = config_or_dict.model_dump()
+            else:
+                data = self._config.comm.model_dump()
+                data["enable"] = True
+                if isinstance(config_or_dict, dict):
+                    data = _deep_merge_dict(data, config_or_dict)
+            if overrides:
+                data = _deep_merge_dict(data, overrides)
+            comm_cfg = CommConfig.model_validate(data)
         new_cfg = self._config.model_copy(deep=True)
-        new_cfg.comm = CommConfig.model_validate(data)
+        new_cfg.comm = comm_cfg
         return self._clone(config=new_cfg)
 
     def with_codebook(self, codebook: Codebook) -> Dataset:
@@ -963,21 +1104,25 @@ class Dataset:
                 updates["scene_ids"] = list(self._catalog.scene_ids)
         return self._clone(**updates)
 
-    def cache_paths(self, maxsize: int = 512) -> Dataset:
-        """Pin raw global-frame ``Paths`` in an in-memory LRU cache shared across derived views."""
+    def cache_paths(self, maxsize: int | None = None) -> Dataset:
+        """Pin raw global-frame ``Paths`` in an in-memory LRU cache shared across derived views.
+
+        When ``maxsize=None`` (default), automatically sizes to ``max(512, len(self))``.
+        """
         if self._path_store is None:
             return self
+        cap = max(512, len(self)) if maxsize is None else int(maxsize)
         if isinstance(self._path_store, MatPathReader):
             new_store: MatPathReader | ShardedPathStore = MatPathReader(
                 self._path_store.catalog,
                 power_normalization_db=self._path_store.power_normalization_db,
-                cache_maxsize=int(maxsize),
+                cache_maxsize=cap,
             )
             return self._clone(path_store=new_store)
         if isinstance(self._path_store, ShardedPathStore):
             new_store = ShardedPathStore(
                 self._path_store.store_dir,
-                link_cache_maxsize=int(maxsize),
+                link_cache_maxsize=cap,
             )
             return self._clone(path_store=new_store)
         return self
@@ -987,15 +1132,25 @@ class Dataset:
         param_path: str,
         values: Sequence[Any],
     ) -> Iterator[tuple[Any, Dataset]]:
-        """Yield ``(value, DatasetView)`` pairs sharing the same underlying raw-``Paths`` cache."""
+        """Yield ``(value, DatasetView)`` pairs sharing the same underlying raw-``Paths`` cache.
+
+        Supports convenience shortcuts ``"radar.rotation"`` (applies to both Tx & Rx) and
+        ``"radar.phase_sign"``, as well as any dotted Pydantic config path.
+        """
+        norm = param_path.replace("__", ".").strip()
         for val in values:
-            yield val, self.with_config(**{param_path: val})
+            if norm == "radar.rotation":
+                yield val, self.with_radar(rotation=val)
+            elif norm == "radar.phase_sign":
+                yield val, self.with_radar(phase_sign=val)
+            else:
+                yield val, self.with_config(**{param_path: val})
 
     def save_config(self, path: str | Path | None = None) -> Path:
         """Persist the current soft-configured ``DeepVerseConfig`` to YAML/JSON.
 
-        Defaults to ``<scenario_root>/param/config.yaml`` so future ``dv.open(scenario_root)``
-        picks it up automatically.
+        Defaults to ``<scenario_root>/param/config.yaml`` and invalidates any stale
+        ``param/catalog.json`` so future ``dv.open(scenario_root)`` picks it up immediately.
         """
         if path is None:
             if self._scenario_root is None:
@@ -1003,7 +1158,16 @@ class Dataset:
             out = self._scenario_root / "param" / "config.yaml"
         else:
             out = Path(path)
-        return save_config(self._config, out)
+        saved = save_config(self._config, out)
+        # Invalidate cached catalog.json if saving into this scenario's directory
+        if self._scenario_root is not None:
+            stale_catalog = self._scenario_root / "param" / "catalog.json"
+            if stale_catalog.is_file():
+                try:
+                    stale_catalog.unlink()
+                except OSError:
+                    pass
+        return saved
 
     # ------------------------------------------------------------------
     # Internal Synthesis & Caching Engine
@@ -1184,7 +1348,17 @@ class Dataset:
         return False
 
     def _disk_cache_path(self, modality: str, scene_id: int) -> Path | None:
-        if self._cache_dir is None or self._is_stochastic_uncacheable(modality):
+        if self._cache_dir is None:
+            return None
+        if self._is_stochastic_uncacheable(modality):
+            if not self._warned_uncacheable:
+                self._warned_uncacheable = True
+                warnings.warn(
+                    f"Skipping cache_dir for stochastic modality {modality!r} because impairments.seed "
+                    "is None (unseeded random noise). Set impairments.seed=<int> to enable deterministic caching.",
+                    UserWarning,
+                    stacklevel=3,
+                )
             return None
         return self._cache_dir / self.recipe_hash[:16] / f"{modality}_s{scene_id}.npy"
 
@@ -1268,6 +1442,10 @@ class Dataset:
             tx, rx = self._radar_link
             return store.load_bs_bs(scene_id, tx_bs=tx, rx_bs=rx).paths
 
+        if modality == "comm_paths":
+            store = self._require_path_store()
+            return store.load_bs_ue(scene_id, tx_bs=self._bs, ue_idx=self._ue).paths
+
         if modality == "radar":
             store = self._require_path_store()
             tx, rx = self._radar_link
@@ -1343,6 +1521,7 @@ class Dataset:
         compression: str | None = "lzf",
         resume: bool = True,
         overwrite: bool = False,
+        progress: bool = True,
     ) -> Path:
         """Materialize and export selected modalities for all scenes in one line.
 
@@ -1415,88 +1594,108 @@ class Dataset:
 
         shard_entries: list[dict[str, Any]] = []
         n_total = len(self._scene_ids)
+        pbar: Any = None
+        if progress:
+            try:
+                from tqdm import tqdm
 
-        for shard_idx, start in enumerate(range(0, n_total, shard_size)):
-            end = min(start + shard_size, n_total)
-            shard_scene_ids = self._scene_ids[start:end]
-            fname = f"shard_{shard_idx:04d}.{resolved_fmt}"
-            shard_file = out_path / fname
+                pbar = tqdm(
+                    total=n_total,
+                    desc=f"Exporting {self.scenario_name} ({','.join(mod_list)})",
+                    unit="scene",
+                )
+            except ImportError:
+                pbar = None
 
-            if fname in completed and completed[fname]["scene_ids"] == shard_scene_ids:
-                shard_entries.append(completed[fname])
-                continue
+        try:
+            for shard_idx, start in enumerate(range(0, n_total, shard_size)):
+                end = min(start + shard_size, n_total)
+                shard_scene_ids = self._scene_ids[start:end]
+                fname = f"shard_{shard_idx:04d}.{resolved_fmt}"
+                shard_file = out_path / fname
 
-            # DAG-deduplicated per-scene synthesis: compute radar/comm at most ONCE per scene!
-            per_mod_items: dict[str, list[Any]] = {m: [] for m in mod_list}
-            for pos_i in range(start, end):
-                sid = self._scene_ids[pos_i]
-                radar_cube: np.ndarray | None = None
-                comm_h: np.ndarray | None = None
-                beam_p: np.ndarray | None = None
+                if fname in completed and completed[fname]["scene_ids"] == shard_scene_ids:
+                    shard_entries.append(completed[fname])
+                    if pbar is not None:
+                        pbar.update(len(shard_scene_ids))
+                    continue
 
-                if need_radar_base and self._exported_reader is None:
-                    radar_cube = (
-                        self.get_modality_item("radar", pos_i)
-                        if "radar" in mod_set
-                        else self._get_base_for_derived("radar", pos_i, sid)
-                    )
-                if need_comm_base and self._exported_reader is None:
-                    comm_h = (
-                        self.get_modality_item("comm", pos_i)
-                        if "comm" in mod_set
-                        else self._get_base_for_derived("comm", pos_i, sid)
-                    )
+                # DAG-deduplicated per-scene synthesis: compute radar/comm at most ONCE per scene!
+                per_mod_items: dict[str, list[Any]] = {m: [] for m in mod_list}
+                for pos_i in range(start, end):
+                    sid = self._scene_ids[pos_i]
+                    radar_cube: np.ndarray | None = None
+                    comm_h: np.ndarray | None = None
+                    beam_p: np.ndarray | None = None
 
-                for mod in mod_list:
-                    if self._exported_reader is not None and mod in self._exported_reader.modalities:
-                        val = self._exported_reader.read_item(mod, sid)
-                    elif mod == "radar" and radar_cube is not None:
-                        val = radar_cube
-                    elif mod == "range_angle" and radar_cube is not None:
-                        val = self._dsp_range_angle(radar_cube)
-                    elif mod == "range_doppler" and radar_cube is not None:
-                        val = self._dsp_range_doppler(radar_cube)
-                    elif mod == "comm" and comm_h is not None:
-                        val = comm_h
-                    elif mod == "beam_powers" and comm_h is not None:
-                        if beam_p is None:
-                            beam_p = self._get_codebook().beam_powers(comm_h)
-                        val = beam_p
-                    elif mod == "best_beam" and comm_h is not None:
-                        if beam_p is None:
-                            beam_p = self._get_codebook().beam_powers(comm_h)
-                        val = int(np.argmax(beam_p))
-                    else:
-                        val = self.get_modality_item(mod, pos_i)
-                    per_mod_items[mod].append(val)
+                    if need_radar_base and self._exported_reader is None:
+                        radar_cube = (
+                            self.get_modality_item("radar", pos_i)
+                            if "radar" in mod_set
+                            else self._get_base_for_derived("radar", pos_i, sid)
+                        )
+                    if need_comm_base and self._exported_reader is None:
+                        comm_h = (
+                            self.get_modality_item("comm", pos_i)
+                            if "comm" in mod_set
+                            else self._get_base_for_derived("comm", pos_i, sid)
+                        )
 
-            arrays: dict[str, np.ndarray] = {
-                mod: np.stack([np.asarray(x) for x in per_mod_items[mod]], axis=0)
-                for mod in mod_list
-            }
+                    for mod in mod_list:
+                        if self._exported_reader is not None and mod in self._exported_reader.modalities:
+                            val = self._exported_reader.read_item(mod, sid)
+                        elif mod == "radar" and radar_cube is not None:
+                            val = radar_cube
+                        elif mod == "range_angle" and radar_cube is not None:
+                            val = self._dsp_range_angle(radar_cube)
+                        elif mod == "range_doppler" and radar_cube is not None:
+                            val = self._dsp_range_doppler(radar_cube)
+                        elif mod == "comm" and comm_h is not None:
+                            val = comm_h
+                        elif mod == "beam_powers" and comm_h is not None:
+                            if beam_p is None:
+                                beam_p = self._get_codebook().beam_powers(comm_h)
+                            val = beam_p
+                        elif mod == "best_beam" and comm_h is not None:
+                            if beam_p is None:
+                                beam_p = self._get_codebook().beam_powers(comm_h)
+                            val = int(np.argmax(beam_p))
+                        else:
+                            val = self.get_modality_item(mod, pos_i)
+                        per_mod_items[mod].append(val)
+                    if pbar is not None:
+                        pbar.update(1)
 
-            tmp_file = _unique_tmp_path(shard_file)
-            if resolved_fmt == "h5":
-                import h5py
-
-                with h5py.File(tmp_file, "w") as h5f:
-                    for mod, arr in arrays.items():
-                        use_comp = compression if arr.size >= 64 else None
-                        chunks = (1, *arr.shape[1:]) if (use_comp is not None and arr.ndim >= 2) else None
-                        h5f.create_dataset(mod, data=arr, compression=use_comp, chunks=chunks)
-            else:
-                with open(tmp_file, "wb") as fh:
-                    np.savez_compressed(fh, **arrays)
-            os.replace(tmp_file, shard_file)
-
-            shard_entries.append(
-                {
-                    "filename": fname,
-                    "scene_ids": shard_scene_ids,
-                    "num_scenes": len(shard_scene_ids),
+                arrays: dict[str, np.ndarray] = {
+                    mod: np.stack([np.asarray(x) for x in per_mod_items[mod]], axis=0)
+                    for mod in mod_list
                 }
-            )
-            _atomic_write_json(manifest_path, {**manifest_base, "shards": shard_entries})
+
+                tmp_file = _unique_tmp_path(shard_file)
+                if resolved_fmt == "h5":
+                    import h5py
+
+                    with h5py.File(tmp_file, "w") as h5f:
+                        for mod, arr in arrays.items():
+                            use_comp = compression if arr.size >= 64 else None
+                            chunks = (1, *arr.shape[1:]) if (use_comp is not None and arr.ndim >= 2) else None
+                            h5f.create_dataset(mod, data=arr, compression=use_comp, chunks=chunks)
+                else:
+                    with open(tmp_file, "wb") as fh:
+                        np.savez_compressed(fh, **arrays)
+                os.replace(tmp_file, shard_file)
+
+                shard_entries.append(
+                    {
+                        "filename": fname,
+                        "scene_ids": shard_scene_ids,
+                        "num_scenes": len(shard_scene_ids),
+                    }
+                )
+                _atomic_write_json(manifest_path, {**manifest_base, "shards": shard_entries})
+        finally:
+            if pbar is not None:
+                pbar.close()
 
         _atomic_write_json(manifest_path, {**manifest_base, "shards": shard_entries})
         return out_path
@@ -1508,13 +1707,21 @@ class Dataset:
         self,
         ratios: tuple[float, ...] = (0.7, 0.15, 0.15),
         *,
-        strategy: Literal["temporal"] = "temporal",
+        strategy: Literal["temporal", "episode"] = "temporal",
         gap: int = 0,
+        max_scene_step: int = 1,
     ) -> tuple[Dataset, ...]:
-        """Return leak-free contiguous ``Dataset`` splits separated by ``gap`` buffer scenes."""
-        if strategy != "temporal":
-            raise ValueError(f"Unsupported split strategy {strategy!r}; expected 'temporal'.")
-        index_groups = compute_leak_free_splits(len(self), ratios=ratios, gap=gap)
+        """Return leak-free ``Dataset`` splits (``strategy='temporal'`` or ``'episode'``)."""
+        if strategy == "temporal":
+            index_groups = compute_leak_free_splits(len(self), ratios=ratios, gap=gap)
+        elif strategy == "episode":
+            index_groups = compute_episode_splits(
+                self._scene_ids, ratios=ratios, max_scene_step=max_scene_step
+            )
+        else:
+            raise ValueError(
+                f"Unsupported split strategy {strategy!r}; expected 'temporal' or 'episode'."
+            )
         return tuple(
             self._clone(scene_ids=[self._scene_ids[i] for i in group]) for group in index_groups
         )

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Sequence
 
 from . import __version__
-from .config import save_config
+from .config import load_config, save_config
 from .datasets import open_dataset
 from .io import ScenarioCatalog, build_default_config, pack_scenario
 from .radar import get_radar_preset, list_radar_presets
@@ -20,6 +20,32 @@ def _cmd_info(args: argparse.Namespace) -> int:
     if not target.exists():
         print(f"Error: path not found: {target}", file=sys.stderr)
         return 1
+
+    if target.is_file() and target.suffix.lower() in (".yaml", ".yml", ".json", ".m"):
+        cfg = load_config(target)
+        print(f"DeepVerse Config: {target}")
+        print(f"  Scenario:   {cfg.scenario} (folder={cfg.dataset_folder or 'relative'})")
+        print(f"  BS IDs:     {cfg.basestations} | Scenes: {'auto (all)' if cfg.scenes is None else len(cfg.scenes)}")
+        if cfg.radar.enable:
+            cf_str = f"{cfg.radar.carrier_freq/1e9:.3g} GHz" if cfg.radar.carrier_freq else "scenario default"
+            print(
+                f"  Radar:      enabled | f_0={cf_str} | "
+                f"{cfg.radar.fmcw.n_samples_per_chirp}x{cfg.radar.fmcw.n_chirps} | "
+                f"noise={cfg.radar.impairments.enable_noise}"
+            )
+        else:
+            print("  Radar:      disabled")
+        if cfg.comm.enable:
+            print(
+                f"  Comm:       enabled | BW={cfg.comm.ofdm.bandwidth_hz/1e6:.3g} MHz | "
+                f"K={cfg.comm.ofdm.subcarriers} | doppler={cfg.comm.enable_doppler}"
+            )
+        else:
+            print("  Comm:       disabled")
+        print(
+            f"  Sensors:    camera={cfg.sensors.camera}, lidar={cfg.sensors.lidar}, position={cfg.sensors.position}"
+        )
+        return 0
 
     manifest_path = target / "manifest.json"
     if target.is_dir() and manifest_path.is_file():

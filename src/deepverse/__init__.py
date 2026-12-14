@@ -1,45 +1,101 @@
 """DeepVerse 6G (1.0 Beta) — Multi-modal digital twin dataset & wireless/radar physics framework."""
 
 from . import comm, config, datasets, io, physics, radar, sensors
-from .comm import Codebook, DFTCodebook, MeasuredPatternCodebook, OFDMChannel
-from .config import DeepVerseConfig, load_config, save_config
-from .datasets import Dataset, ModalityView, SceneView, WindowedDataset, open_dataset as open
+from .comm import (
+    Codebook,
+    DFTCodebook,
+    MeasuredPatternCodebook,
+    OFDMChannel,
+    get_comm_preset,
+    list_comm_presets,
+)
+from .config import (
+    AntennaConfig,
+    CommConfig,
+    DeepVerseConfig,
+    FMCWConfig,
+    OFDMConfig,
+    RadarConfig,
+    RFImpairmentsConfig,
+    SensorConfig,
+    load_config,
+    save_config,
+)
+from .datasets import (
+    Dataset,
+    ModalityView,
+    SceneView,
+    WindowedDataset,
+    open_dataset,
+    open_dataset as open,
+)
 from .io import MatPathReader, ScenarioCatalog, ShardedPathStore, open_path_store, pack_scenario
 from .physics import Antenna, Paths
-from .radar import FMCWWaveform, RadarChannel, get_radar_preset, list_radar_presets
+from .radar import (
+    FMCWWaveform,
+    RadarChannel,
+    angle_axis_deg,
+    ca_cfar_2d,
+    get_radar_preset,
+    list_radar_presets,
+    mti_filter,
+    range_angle_map,
+    range_axis_m,
+    range_doppler_map,
+    tdm_doppler_compensate,
+    velocity_axis_mps,
+)
 
 __version__ = "1.0.0b0"
 
 __all__ = [
     "__version__",
     "Antenna",
+    "AntennaConfig",
     "Codebook",
+    "CommConfig",
     "DFTCodebook",
     "Dataset",
     "DeepVerseConfig",
+    "FMCWConfig",
     "FMCWWaveform",
     "MatPathReader",
     "MeasuredPatternCodebook",
     "ModalityView",
     "OFDMChannel",
+    "OFDMConfig",
     "Paths",
+    "RFImpairmentsConfig",
     "RadarChannel",
+    "RadarConfig",
     "ScenarioCatalog",
     "SceneView",
+    "SensorConfig",
     "ShardedPathStore",
     "WindowedDataset",
+    "angle_axis_deg",
+    "ca_cfar_2d",
     "comm",
     "config",
     "datasets",
+    "get_comm_preset",
     "get_radar_preset",
     "io",
+    "list_comm_presets",
     "list_radar_presets",
     "load_config",
+    "mti_filter",
     "open",
+    "open_dataset",
     "open_path_store",
     "pack_scenario",
     "physics",
     "radar",
+    "range_angle_map",
+    "range_axis_m",
+    "range_doppler_map",
     "save_config",
     "sensors",
+    "tdm_doppler_compensate",
+    "velocity_axis_mps",
 ]

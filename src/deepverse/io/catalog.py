@@ -436,7 +436,7 @@ def build_default_config(catalog: ScenarioCatalog) -> DeepVerseConfig:
         dataset_folder=str(catalog.scenario_root.parent),
         scenario=catalog.scenario_name,
         basestations=bs_ids,
-        scenes=list(catalog.scene_ids) if catalog.scene_ids else None,
+        scenes=None,
         comm=CommConfig(
             enable=has_wireless and catalog.num_ue_estimate > 0,
             enable_doppler=bool(catalog.wireless_params.doppler_available)

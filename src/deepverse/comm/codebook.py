@@ -174,6 +174,12 @@ class DFTCodebook(Codebook):
         powers = np.mean(np.real(proj) ** 2 + np.imag(proj) ** 2, axis=-1)
         return np.maximum(powers, 0.0)
 
+    def __repr__(self) -> str:
+        return (
+            f"DFTCodebook(num_antennas={self.num_antennas}, num_beams={self.num_beams}, "
+            f"spacing={self.spacing}, phase_sign={self.phase_sign})"
+        )
+
 
 class MeasuredPatternCodebook(Codebook):
     """Hardware-calibrated codebook using chamber-measured beam power patterns.
@@ -329,3 +335,9 @@ class MeasuredPatternCodebook(Codebook):
         spec = self.angular_spectrum(channel)  # (N_grid,)
         powers = self.patterns @ (spec * self.quadrature_weights)  # (M,)
         return np.maximum(powers, 0.0)
+
+    def __repr__(self) -> str:
+        return (
+            f"MeasuredPatternCodebook(num_antennas={self.num_antennas}, num_beams={self.num_beams}, "
+            f"grid={self.angles_deg.size}, chamber_offset_deg={self.chamber_offset_deg})"
+        )
