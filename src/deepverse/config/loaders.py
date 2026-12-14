@@ -188,13 +188,20 @@ def normalize_legacy_dict(raw: dict[str, Any]) -> dict[str, Any]:
         sensors.setdefault("camera", bool(data.pop("camera")))
     if "camera_id" in data:
         cam_ids = data.pop("camera_id")
-        if isinstance(cam_ids, int):
+        if isinstance(cam_ids, (int, str)):
             cam_ids = [cam_ids]
         sensors.setdefault("camera_ids", cam_ids)
-    if "camera_ids" in sensors and isinstance(sensors["camera_ids"], int):
+    if "camera_ids" in sensors and isinstance(sensors["camera_ids"], (int, str)):
         sensors["camera_ids"] = [sensors["camera_ids"]]
     if "lidar" in data:
         sensors.setdefault("lidar", bool(data.pop("lidar")))
+    if "lidar_id" in data:
+        lidar_ids = data.pop("lidar_id")
+        if isinstance(lidar_ids, (int, str)):
+            lidar_ids = [lidar_ids]
+        sensors.setdefault("lidar_ids", lidar_ids)
+    if "lidar_ids" in sensors and isinstance(sensors["lidar_ids"], (int, str)):
+        sensors["lidar_ids"] = [sensors["lidar_ids"]]
     if "position" in data:
         sensors.setdefault("position", bool(data.pop("position")))
     if sensors:

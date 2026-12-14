@@ -390,8 +390,9 @@ class SensorConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     camera: bool = False
-    camera_ids: list[int] | None = None
+    camera_ids: list[int | str] | None = None
     lidar: bool = False
+    lidar_ids: list[int | str] | None = None
     position: bool = False
 
 

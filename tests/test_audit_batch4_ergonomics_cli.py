@@ -166,6 +166,20 @@ def test_legacy_matlab_config_hardening() -> None:
     assert cfg.comm.bs_antenna.rotation == (0.0, 0.0, -90.0)
     assert cfg.radar.fmcw.active_tx_mask == [True, False, False]
 
+    # Real DT31 config.m uses string camera_id & lidar_id lists!
+    dt31_m = """
+    dv.dataset_folder = 'scenarios';
+    dv.scenario = 'DT31';
+    dv.scenes = [0:10];
+    dv.camera = false;
+    dv.camera_id = ["unit1_cam1"];
+    dv.lidar = false;
+    dv.lidar_id = ["unit1_lidar1"];
+    """
+    cfg_dt31 = load_config(parse_legacy_matlab_config(dt31_m))
+    assert cfg_dt31.sensors.camera_ids == ["unit1_cam1"]
+    assert cfg_dt31.sensors.lidar_ids == ["unit1_lidar1"]
+
 
 # ---------------------------------------------------------------------------
 # 4. Packaging & top-level exports
