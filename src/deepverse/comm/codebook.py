@@ -69,6 +69,13 @@ class Codebook(ABC):
     def best_beam(self, channel: np.ndarray) -> int:
         """Return index of the maximum-power beam (strictly invariant to global channel phase)."""
         powers = self.beam_powers(channel)
+        if powers.size == 0:
+            raise ValueError("Codebook has 0 beams.")
+        if not np.all(np.isfinite(powers)):
+            safe = np.where(np.isfinite(powers), powers, -np.inf)
+            if np.all(safe == -np.inf):
+                raise ValueError("All computed beam powers are non-finite (NaN/inf).")
+            return int(np.argmax(safe))
         return int(np.argmax(powers))
 
     def top_k_beams(self, channel: np.ndarray, k: int = 5) -> np.ndarray:
@@ -76,6 +83,8 @@ class Codebook(ABC):
         if k < 1 or k > self.num_beams:
             raise ValueError(f"k must lie in [1, {self.num_beams}], got {k}.")
         powers = self.beam_powers(channel)
+        if not np.all(np.isfinite(powers)):
+            powers = np.where(np.isfinite(powers), powers, -np.inf)
         return np.argsort(powers)[::-1][:k]
 
 
@@ -230,6 +239,15 @@ class MeasuredPatternCodebook(Codebook):
             np.exp(self.phase_sign * 1j * 2.0 * np.pi * self.spacing * (n_idx @ sin_phi))
             / np.sqrt(self.num_antennas)
         )
+        # u-space quadrature weights du = cos(phi_eff) |d(phi_eff)| in the forward hemisphere
+        # (eliminates 1/cos(phi) off-boresight integration bias and N_grid scaling)
+        in_front = np.abs(effective_angles_rad) <= (0.5 * np.pi)
+        if effective_angles_rad.size > 1:
+            dphi = np.abs(np.gradient(effective_angles_rad))
+        else:
+            dphi = np.ones_like(effective_angles_rad)
+        du = np.where(in_front, np.maximum(np.cos(effective_angles_rad), 0.0) * dphi, 0.0)
+        self.quadrature_weights: np.ndarray = 0.5 * du
 
     @classmethod
     def from_mat_dir(
@@ -307,7 +325,7 @@ class MeasuredPatternCodebook(Codebook):
         return np.maximum(spec, 0.0)
 
     def beam_powers(self, channel: np.ndarray) -> np.ndarray:
-        """Return non-negative real beam power vector ``p = P_meas @ |F_dense^H h|^2``."""
+        """Return non-negative real beam power vector ``p = P_meas @ (w_u * |F_dense^H h|^2)``."""
         spec = self.angular_spectrum(channel)  # (N_grid,)
-        powers = self.patterns @ spec  # (M,)
+        powers = self.patterns @ (spec * self.quadrature_weights)  # (M,)
         return np.maximum(powers, 0.0)

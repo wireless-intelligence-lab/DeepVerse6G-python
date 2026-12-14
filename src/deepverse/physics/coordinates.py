@@ -115,8 +115,11 @@ def rotate_spherical_angles(
     if gamma_deg == 0.0 and beta_deg == 0.0 and alpha_deg == 0.0:
         return theta_arr.copy(), phi_arr.copy()
 
-    rot = gcs_to_lcs_rotation(gamma_deg, beta_deg, alpha_deg)
     orig_shape = np.broadcast_shapes(theta_arr.shape, phi_arr.shape)
+    if int(np.prod(orig_shape)) == 0:
+        return np.empty(orig_shape, dtype=np.float64), np.empty(orig_shape, dtype=np.float64)
+
+    rot = gcs_to_lcs_rotation(gamma_deg, beta_deg, alpha_deg)
     u_gcs = spherical_to_cartesian(
         np.broadcast_to(theta_arr, orig_shape),
         np.broadcast_to(phi_arr, orig_shape),

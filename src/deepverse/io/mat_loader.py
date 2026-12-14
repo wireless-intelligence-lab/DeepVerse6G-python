@@ -130,6 +130,8 @@ def raydata_matrix_to_paths(
         mat = mat[:, : min(int(max_num_paths), mat.shape[1])]
 
     has_doppler = mat.shape[0] >= 10
+    los_raw = mat[7]
+    los = np.where(np.isfinite(los_raw), los_raw, -1).astype(np.int8)
     return Paths(
         power=np.asarray(dbm_to_watts(mat[2] + power_normalization_db), dtype=np.float64),
         phase=np.radians(mat[0]),
@@ -138,7 +140,7 @@ def raydata_matrix_to_paths(
         doa_theta=np.radians(mat[4]),
         dod_phi=np.radians(mat[5]),
         dod_theta=np.radians(mat[6]),
-        los=mat[7].astype(np.int8, copy=False),
+        los=los,
         doppler_vel=mat[8] if has_doppler else None,
         doppler_acc=mat[9] if has_doppler else None,
         carrier_freq=carrier_freq,
@@ -153,7 +155,7 @@ class MatPathReader:
         self,
         catalog: ScenarioCatalog,
         *,
-        power_normalization_db: float = DEFAULT_POWER_NORMALIZATION_DB,
+        power_normalization_db: float | None = None,
         cache_maxsize: int = 0,
     ) -> None:
         if catalog.wireless_params is None:
@@ -162,7 +164,13 @@ class MatPathReader:
             )
         self.catalog = catalog
         self.carrier_freq: float = catalog.wireless_params.carrier_freq
-        self.power_normalization_db: float = float(power_normalization_db)
+        if power_normalization_db is None:
+            # Normalize ray-tracing received power from params.mat transmit_power to 1 W (30 dBm)
+            self.power_normalization_db: float = (
+                DEFAULT_POWER_NORMALIZATION_DB - float(catalog.wireless_params.tx_power_dbm)
+            )
+        else:
+            self.power_normalization_db = float(power_normalization_db)
         self._cache_maxsize: int = max(0, int(cache_maxsize))
         self._cache: OrderedDict[tuple[LinkType, int, int, int, int | None], LinkData] = OrderedDict()
         self._lock = Lock()

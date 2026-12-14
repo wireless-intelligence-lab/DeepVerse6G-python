@@ -126,7 +126,15 @@ class OFDMChannel:
     ) -> OFDMChannel:
         """Instantiate an ``OFDMChannel`` from a validated ``CommConfig``."""
         effective_cf = comm_cfg.carrier_freq if comm_cfg.carrier_freq is not None else carrier_freq
-        has_imp = comm_cfg.impairments.enable_noise or comm_cfg.impairments.lo_phase_noise_std_rad > 0
+        imp = comm_cfg.impairments
+        has_imp = (
+            imp.enable_noise
+            or imp.lo_phase_noise_std_rad > 0
+            or imp.antenna_gain_dbi != 0.0
+            or imp.adc_bits is not None
+            or imp.tx_power_dbm != 30.0
+            or imp.if_hpf_cutoff_hz is not None
+        )
         return cls(
             tx_antenna=tx_antenna,
             rx_antenna=rx_antenna,
@@ -135,8 +143,9 @@ class OFDMChannel:
             total_subcarriers=comm_cfg.ofdm.subcarriers,
             selected_subcarriers=comm_cfg.ofdm.selected_subcarriers,
             doppler_shift=comm_cfg.enable_doppler,
+            centered_subcarriers=comm_cfg.ofdm.centered_subcarriers,
             max_num_paths=comm_cfg.num_paths,
-            impairments=comm_cfg.impairments if has_imp else None,
+            impairments=imp if has_imp else None,
             dtype=dtype,
             device=device,
             backend=backend,
@@ -199,6 +208,12 @@ class OFDMChannel:
         return_torch: bool = False,
     ) -> Any:
         """Synthesize the MIMO OFDM channel tensor ``H`` of shape ``(N_rx_ports, N_tx_ports, K_sel)``."""
+        if self.impairments is not None and self.impairments.if_hpf_cutoff_hz is not None:
+            raise ValueError(
+                "if_hpf_cutoff_hz is a time-domain analog filter and cannot be applied to "
+                "frequency-domain OFDM subcarriers."
+            )
+
         local_paths = (
             paths
             if paths.antenna_applied
@@ -211,6 +226,7 @@ class OFDMChannel:
         n_rx = self.rx_antenna.num_ports
         n_tx = self.tx_antenna.num_ports
         n_sc = int(self.subcarrier_freqs.shape[0])
+        subcarrier_bw = self.bandwidth_hz / float(self.total_subcarriers)
 
         if self.backend == "torch":
             ch_t = self._generate_torch(local_paths, time_offset=time_offset)
@@ -218,9 +234,9 @@ class OFDMChannel:
                 ch_np = apply_rf_impairments(
                     ch_t.detach().cpu().numpy(),
                     self.impairments,
-                    fs_hz=self.bandwidth_hz,
+                    fs_hz=subcarrier_bw,
                     fast_time_axis=-1,
-                    slow_time_axis=-1,
+                    slow_time_axis=None,
                     rng=rng,
                 )
                 self.coeffs = ch_np
@@ -267,9 +283,9 @@ class OFDMChannel:
             channel = apply_rf_impairments(
                 channel,
                 self.impairments,
-                fs_hz=self.bandwidth_hz,
+                fs_hz=subcarrier_bw,
                 fast_time_axis=-1,
-                slow_time_axis=-1,
+                slow_time_axis=None,
                 rng=rng,
             )
 

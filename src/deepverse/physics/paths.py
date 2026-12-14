@@ -213,27 +213,44 @@ class Paths:
         return self.filter_mask(mask)
 
     def prune_by_power(self, min_rel_db: float) -> Paths:
-        """Keep only paths within ``min_rel_db`` (<= 0 dB) of the strongest path."""
+        """Keep only finite-power paths within ``min_rel_db`` (<= 0 dB) of the strongest path."""
         if min_rel_db > 0.0:
             raise ValueError(f"min_rel_db must be <= 0.0 dB, got {min_rel_db}.")
         if self.num_paths == 0:
             return self
-        peak_power = float(np.max(self.power))
+        finite_mask = np.isfinite(self.power)
+        if not np.any(finite_mask):
+            return self.filter_mask(np.zeros(self.num_paths, dtype=bool))
+        peak_power = float(np.max(self.power[finite_mask]))
         if peak_power <= 0.0:
             return self.filter_mask(np.zeros(self.num_paths, dtype=bool))
         threshold = peak_power * float(db_to_linear(min_rel_db))
-        return self.filter_mask(self.power >= threshold)
+        return self.filter_mask(finite_mask & (self.power >= threshold))
 
     def top_k(self, k: int) -> Paths:
-        """Return a new ``Paths`` keeping the ``k`` strongest paths sorted by descending power."""
+        """Return a new ``Paths`` keeping the ``k`` strongest finite-power paths sorted descending."""
         if k < 0:
             raise ValueError(f"k must be >= 0, got {k}.")
-        if self.num_paths <= k:
-            return self
-        if k == 0:
+        if k == 0 or self.num_paths == 0:
             return self.filter_mask(np.zeros(self.num_paths, dtype=bool))
-        idx = np.argpartition(self.power, -k)[-k:]
-        idx = idx[np.argsort(self.power[idx])[::-1]]
+
+        finite_mask = np.isfinite(self.power)
+        if not np.all(finite_mask):
+            valid_idx = np.flatnonzero(finite_mask)
+            if valid_idx.size == 0:
+                return self.filter_mask(np.zeros(self.num_paths, dtype=bool))
+            valid_powers = self.power[valid_idx]
+            if valid_idx.size <= k:
+                idx = valid_idx[np.argsort(valid_powers)[::-1]]
+            else:
+                sub = np.argpartition(valid_powers, -k)[-k:]
+                idx = valid_idx[sub[np.argsort(valid_powers[sub])[::-1]]]
+        else:
+            if self.num_paths <= k:
+                return self
+            idx = np.argpartition(self.power, -k)[-k:]
+            idx = idx[np.argsort(self.power[idx])[::-1]]
+
         return Paths(
             power=self.power[idx].copy(),
             phase=self.phase[idx].copy(),
@@ -320,16 +337,25 @@ class Paths:
         doa_theta_f = doa_theta_lcs[mask]
         doa_phi_f = doa_phi_lcs[mask]
         power_f = self.power[mask].copy()
+        phase_f = self.phase[mask].copy()
 
         if apply_pattern and power_f.size > 0:
             g_tx = tx_antenna.element_pattern_gain(dod_theta_f, dod_phi_f)
             g_rx = rx_antenna.element_pattern_gain(doa_theta_f, doa_phi_f)
             # element_pattern_gain returns field amplitude gain; power scales by |g|^2
             power_f = power_f * (np.abs(g_tx) ** 2) * (np.abs(g_rx) ** 2)
+            if np.iscomplexobj(g_tx):
+                phase_f = phase_f + np.angle(g_tx)
+            elif np.any(g_tx < 0.0):
+                phase_f = phase_f + np.where(g_tx < 0.0, np.pi, 0.0)
+            if np.iscomplexobj(g_rx):
+                phase_f = phase_f + np.angle(g_rx)
+            elif np.any(g_rx < 0.0):
+                phase_f = phase_f + np.where(g_rx < 0.0, np.pi, 0.0)
 
         return Paths(
             power=power_f,
-            phase=self.phase[mask].copy(),
+            phase=phase_f,
             toa=self.toa[mask].copy(),
             dod_theta=dod_theta_f,
             dod_phi=dod_phi_f,

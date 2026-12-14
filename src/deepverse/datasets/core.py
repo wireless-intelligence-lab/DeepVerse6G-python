@@ -890,13 +890,19 @@ class Dataset:
         tx_ant = Antenna.from_config(tx_cfgs[self._radar_link[0]])
         rx_ant = Antenna.from_config(rx_cfgs[self._radar_link[1]])
         f0 = rcfg.carrier_freq if rcfg.carrier_freq is not None else store.carrier_freq
-        wf = FMCWWaveform.from_config(rcfg.fmcw, carrier_freq=f0)
+        n_tx_tdm = (
+            tx_ant.num_ports
+            if (rcfg.fmcw.tdm_mimo and rcfg.fmcw.active_tx_mask is None)
+            else None
+        )
+        wf = FMCWWaveform.from_config(rcfg.fmcw, carrier_freq=f0, n_tx_tdm=n_tx_tdm)
         has_imp = (
             rcfg.impairments.enable_noise
             or rcfg.impairments.if_hpf_cutoff_hz is not None
             or rcfg.impairments.adc_bits is not None
             or rcfg.impairments.lo_phase_noise_std_rad > 0
             or rcfg.impairments.antenna_gain_dbi != 0
+            or rcfg.impairments.tx_power_dbm != 30.0
         )
         self._radar_channel = RadarChannel(
             tx_antenna=tx_ant,

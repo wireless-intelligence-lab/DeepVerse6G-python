@@ -9,11 +9,14 @@ Fixes legacy 0.x Bug #6:
 
 from __future__ import annotations
 
+from functools import lru_cache
+from typing import Literal
+
 import numpy as np
 from scipy import signal as sp_signal
 
 from ..config.schema import RFImpairmentsConfig
-from .constants import REFERENCE_TEMP_K, db_to_linear, thermal_noise_power_w
+from .constants import REFERENCE_TEMP_K, db_to_linear, dbm_to_watts, thermal_noise_power_w
 
 
 def compute_thermal_noise_sigma(
@@ -94,6 +97,12 @@ def add_awgn(
     return arr + noise, sigma
 
 
+@lru_cache(maxsize=64)
+def _butter_highpass_sos(order: int, cutoff_hz: float, fs_hz: float) -> np.ndarray:
+    nyquist = 0.5 * fs_hz
+    return sp_signal.butter(order, cutoff_hz / nyquist, btype="highpass", output="sos")
+
+
 def apply_if_highpass_filter(
     iq: np.ndarray,
     fs_hz: float,
@@ -101,17 +110,49 @@ def apply_if_highpass_filter(
     *,
     order: int = 2,
     axis: int = -1,
+    init_state: Literal["steady", "zero"] = "steady",
 ) -> np.ndarray:
-    """Apply a Butterworth analog-equivalent IF high-pass filter along the fast-time axis."""
+    """Apply a Butterworth analog-equivalent IF high-pass filter along the fast-time axis.
+
+    Parameters
+    ----------
+    init_state : {"steady", "zero"}
+        - ``"steady"`` (default): initializes filter state with ``sosfilt_zi`` scaled by
+          the first sample so DC offsets do not produce artificial startup ringing.
+        - ``"zero"``: zero initial filter state.
+    """
+    arr = np.asarray(iq)
     nyquist = 0.5 * fs_hz
     if not (0.0 < cutoff_hz < nyquist):
         raise ValueError(
             f"IF HPF cutoff_hz ({cutoff_hz}) must lie in (0, Fs/2={nyquist})."
         )
-    sos = sp_signal.butter(order, cutoff_hz / nyquist, btype="highpass", output="sos")
-    real_f = sp_signal.sosfilt(sos, np.real(iq), axis=axis)
-    imag_f = sp_signal.sosfilt(sos, np.imag(iq), axis=axis)
-    return (real_f + 1j * imag_f).astype(iq.dtype, copy=False)
+    if arr.size == 0:
+        return arr.copy()
+
+    sos = _butter_highpass_sos(int(order), float(cutoff_hz), float(fs_hz))
+    ax = axis % arr.ndim
+
+    if init_state == "zero":
+        real_f = sp_signal.sosfilt(sos, np.real(arr), axis=ax)
+        imag_f = sp_signal.sosfilt(sos, np.imag(arr), axis=ax)
+    elif init_state == "steady":
+        zi_base = sp_signal.sosfilt_zi(sos)  # (n_sections, 2)
+        zi_shape = [1] * (arr.ndim + 1)
+        zi_shape[0] = sos.shape[0]
+        zi_shape[ax + 1] = 2
+        zi_b = zi_base.reshape(zi_shape)
+
+        r_in = np.real(arr)
+        i_in = np.imag(arr)
+        r0 = np.take(r_in, [0], axis=ax)[None, ...]
+        i0 = np.take(i_in, [0], axis=ax)[None, ...]
+        real_f, _ = sp_signal.sosfilt(sos, r_in, axis=ax, zi=zi_b * r0)
+        imag_f, _ = sp_signal.sosfilt(sos, i_in, axis=ax, zi=zi_b * i0)
+    else:
+        raise ValueError(f"Unknown init_state {init_state!r}; expected 'steady' or 'zero'.")
+
+    return (real_f + 1j * imag_f).astype(arr.dtype, copy=False)
 
 
 def apply_lo_phase_noise(
@@ -141,6 +182,8 @@ def apply_adc_quantization(
     """Apply symmetric uniform mid-tread ADC quantization to I and Q channels."""
     if n_bits < 2:
         raise ValueError(f"n_bits must be >= 2, got {n_bits}.")
+    if iq.size == 0:
+        return iq.copy()
     max_amp = full_scale
     if max_amp is None:
         max_amp = float(max(np.max(np.abs(np.real(iq))), np.max(np.abs(np.imag(iq)))))
@@ -163,27 +206,35 @@ def apply_rf_impairments(
     *,
     fs_hz: float,
     fast_time_axis: int = -1,
-    slow_time_axis: int = -2,
+    slow_time_axis: int | None = -2,
     rng: np.random.Generator | None = None,
 ) -> np.ndarray:
     """Apply configured RF receiver impairments to raw complex IQ data in physical order:
 
-    1. Analog gain offset (if ``antenna_gain_dbi != 0``)
-    2. LO phase noise (if ``lo_phase_noise_std_rad > 0``)
-    3. Complex thermal AWGN (if ``enable_noise``)
-    4. Analog IF high-pass filter (if ``if_hpf_cutoff_hz`` is set)
-    5. ADC quantization (if ``adc_bits`` is set)
+    1. Transmit power scaling from 1 W (30 dBm) reference to ``tx_power_dbm``
+    2. Analog gain offset (if ``antenna_gain_dbi != 0``)
+    3. LO phase noise (per-step along ``slow_time_axis``, or scalar CPE when ``slow_time_axis=None``)
+    4. Complex thermal AWGN (if ``enable_noise``)
+    5. Analog IF high-pass filter (if ``if_hpf_cutoff_hz`` is set)
+    6. ADC quantization (if ``adc_bits`` is set)
     """
     gen = np.random.default_rng(config.seed) if rng is None else rng
     out = np.asarray(iq).copy()
 
+    if config.tx_power_dbm != 30.0:
+        out = out * np.sqrt(float(dbm_to_watts(config.tx_power_dbm)))
+
     if config.antenna_gain_dbi != 0.0:
         out = out * np.sqrt(float(db_to_linear(config.antenna_gain_dbi)))
 
-    if config.lo_phase_noise_std_rad > 0.0 and out.ndim >= 2:
-        out = apply_lo_phase_noise(
-            out, config.lo_phase_noise_std_rad, axis=slow_time_axis, rng=gen
-        )
+    if config.lo_phase_noise_std_rad > 0.0:
+        if slow_time_axis is None:
+            phase = float(gen.normal(0.0, config.lo_phase_noise_std_rad))
+            out = (out * np.exp(1j * phase)).astype(out.dtype, copy=False)
+        elif out.ndim >= 2:
+            out = apply_lo_phase_noise(
+                out, config.lo_phase_noise_std_rad, axis=slow_time_axis, rng=gen
+            )
 
     if config.enable_noise:
         bw = config.if_bandwidth_hz if config.if_bandwidth_hz is not None else fs_hz

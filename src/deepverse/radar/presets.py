@@ -184,6 +184,8 @@ def get_radar_preset(
     enable_noise: bool | None = None,
     phase_sign: Literal[1, -1] | None = None,
     carrier_freq: float | None = None,
+    num_paths: int | None = None,
+    min_path_power_db_rel: float | None = None,
     fmcw: dict[str, Any] | None = None,
     impairments: dict[str, Any] | None = None,
     tx_antenna: dict[str, Any] | None = None,
@@ -218,6 +220,10 @@ def get_radar_preset(
 
     if carrier_freq is not None:
         data["carrier_freq"] = float(carrier_freq)
+    if num_paths is not None:
+        data["num_paths"] = int(num_paths)
+    if min_path_power_db_rel is not None:
+        data["min_path_power_db_rel"] = float(min_path_power_db_rel)
     if rotation is not None:
         data["tx_antenna"]["rotation"] = tuple(rotation)
         data["rx_antenna"]["rotation"] = tuple(rotation)
@@ -232,8 +238,12 @@ def get_radar_preset(
     if impairments:
         data["impairments"].update(impairments)
     if tx_antenna:
+        if "shape" in tx_antenna and "positions_lambda" not in tx_antenna:
+            data["tx_antenna"]["positions_lambda"] = None
         data["tx_antenna"].update(tx_antenna)
     if rx_antenna:
+        if "shape" in rx_antenna and "positions_lambda" not in rx_antenna:
+            data["rx_antenna"]["positions_lambda"] = None
         data["rx_antenna"].update(rx_antenna)
 
     return RadarConfig.model_validate(data)

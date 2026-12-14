@@ -12,6 +12,7 @@ from .dsp import (
     range_axis_m,
     range_doppler_map,
     range_fft,
+    tdm_doppler_compensate,
     velocity_axis_mps,
 )
 from .fmcw import FMCWWaveform, RadarChannel
@@ -33,5 +34,6 @@ __all__ = [
     "range_axis_m",
     "range_doppler_map",
     "range_fft",
+    "tdm_doppler_compensate",
     "velocity_axis_mps",
 ]

@@ -161,8 +161,8 @@ def test_mat_path_reader_bs_ue_cache_and_prefetch(tmp_path: Path) -> None:
     assert np.isclose(link_radar.paths.toa[0], 3e-7)
     assert np.isclose(np.degrees(link_radar.paths.doa_phi[0]), 15.0)
     assert np.isclose(link_radar.paths.doppler_vel[0], 12.0)
-    # Power: -90 dBm + 30 dB norm = -60 dBm = 10^(-90/10) = 1e-9 W
-    assert np.isclose(link_radar.paths.power[0], 1e-9)
+    # Power: -90 dBm received from 10 dBm transmit_power -> 100 dB pathloss = 1e-10 W/W (1W-normalized)
+    assert np.isclose(link_radar.paths.power[0], 1e-10, rtol=1e-12, atol=0.0)
     assert np.allclose(link_radar.tx_loc, [1.0, 2.0, 3.0])
 
     # 2. BS-UE link (UE0 with 2 paths + fallback tx_loc from BS1_BS.mat; UE1 empty)

@@ -86,6 +86,8 @@ class Antenna:
             raise ValueError(f"phase_sign must be +1 or -1, got {phase_sign}.")
         if radiation_pattern == "custom" and custom_pattern_fn is None:
             raise ValueError("custom_pattern_fn must be provided when radiation_pattern='custom'.")
+        if float(cosine_q) < 0.0:
+            raise ValueError(f"cosine_q must be >= 0.0, got {cosine_q}.")
 
         self.shape: tuple[int, int] = (int(shape[0]), int(shape[1]))
         if isinstance(spacing, (tuple, list)):
@@ -175,7 +177,9 @@ class Antenna:
 
         half_az = np.radians(self.fov[0]) / 2.0
         half_el = np.radians(self.fov[1]) / 2.0
-        in_az = (phi_arr >= -half_az) & (phi_arr <= half_az)
+        # Wrap azimuth into [-pi, pi) so inputs in [0, 2*pi) work identically to [-pi, pi]
+        phi_wrapped = (phi_arr + np.pi) % (2.0 * np.pi) - np.pi
+        in_az = (phi_wrapped >= -half_az) & (phi_wrapped <= half_az)
         in_el = (theta_arr >= (np.pi / 2.0 - half_el)) & (theta_arr <= (np.pi / 2.0 + half_el))
         return in_az & in_el
 
@@ -216,10 +220,10 @@ class Antenna:
             return gain
 
         if self.radiation_pattern == "cosine_q":
-            # Projection onto boresight (+x) in local frame
+            # Projection onto boresight (+x) in local frame; back hemisphere is strictly 0 even for q=0
             cos_psi = np.sin(theta_b) * np.cos(phi_b)
             forward = np.maximum(cos_psi, 0.0)
-            return forward ** (0.5 * self.cosine_q)
+            return np.where(cos_psi > 0.0, forward ** (0.5 * self.cosine_q), 0.0)
 
         if self.radiation_pattern == "3gpp_38901":
             # 3GPP TR 38.901 Table 7.3-1 (relative to boresight theta=90 deg, phi=0 deg)
@@ -269,9 +273,11 @@ class Antenna:
 
         if apply_elevation_combining and self.elevation_combining_weights is not None:
             n_y, n_z = self.shape
-            # steering is ordered (z, y, P); contract over z with elevation_combining_weights
+            # steering is ordered (z, y, P); apply Hermitian combining w_el^H a_el along z
             steering_zy = steering.reshape(n_z, n_y, n_paths)
-            steering = np.tensordot(self.elevation_combining_weights, steering_zy, axes=([0], [0]))
+            steering = np.tensordot(
+                np.conj(self.elevation_combining_weights), steering_zy, axes=([0], [0])
+            )
 
         return steering
 

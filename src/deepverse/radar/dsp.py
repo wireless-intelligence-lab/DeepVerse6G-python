@@ -11,9 +11,10 @@ and 2D ``(N_samples, N_chirps)`` arrays.
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Literal, Sequence
 
 import numpy as np
+from scipy import stats as sp_stats
 from scipy.ndimage import uniform_filter
 
 from .fmcw import FMCWWaveform
@@ -50,14 +51,25 @@ def _apply_window(arr: np.ndarray, window: WindowName, axis: int) -> np.ndarray:
     return arr * w.reshape(shape)
 
 
-def _to_virtual_cube(iq: np.ndarray, tx_idx: int | None = None) -> np.ndarray:
-    """Normalize 4D ``(N_rx, N_tx, N_s, N_c)`` or 3D ``(N_ant, N_s, N_c)`` to 3D ``(N_ant, N_s, N_c)``."""
+def _to_virtual_cube(
+    iq: np.ndarray,
+    tx_idx: int | None = None,
+    tx_indices: Sequence[int] | None = None,
+) -> np.ndarray:
+    """Normalize 4D ``(N_rx, N_tx, N_s, N_c)`` or 3D ``(N_ant, N_s, N_c)`` to 3D ``(N_ant, N_s, N_c)``.
+
+    For 4D MIMO cubes, virtual channels are ordered with **Tx slowest, Rx fastest**
+    (``tx_0:rx_0..rx_{N_rx-1}, tx_1:rx_0..``), producing a monotonic virtual ULA
+    for standard TDM-MIMO layouts (e.g. TI AWR2243 with ``tx_indices=[0, 2]``).
+    """
     arr = np.asarray(iq)
     if arr.ndim == 4:
         if tx_idx is not None:
             return arr[:, tx_idx, :, :]
+        if tx_indices is not None:
+            arr = arr[:, list(tx_indices), :, :]
         n_rx, n_tx, n_s, n_c = arr.shape
-        return arr.reshape(n_rx * n_tx, n_s, n_c)
+        return arr.transpose(1, 0, 2, 3).reshape(n_tx * n_rx, n_s, n_c)
     if arr.ndim == 3:
         return arr
     if arr.ndim == 2:
@@ -102,6 +114,11 @@ def mti_filter(
     if method == "mean_sub":
         return arr - np.mean(arr, axis=axis, keepdims=True)
     if method == "two_pulse":
+        if arr.shape[axis] < 2:
+            raise ValueError(
+                f"mti_filter(method='two_pulse') requires >= 2 chirps along axis {axis}, "
+                f"got {arr.shape[axis]}."
+            )
         return np.diff(arr, n=1, axis=axis)
     raise ValueError(f"Unknown MTI method {method!r}; expected 'mean_sub' or 'two_pulse'.")
 
@@ -168,6 +185,51 @@ def angle_fft(
     return np.fft.fftshift(spec, axes=axis) if shift else spec
 
 
+def tdm_doppler_compensate(
+    rd_cube: np.ndarray,
+    n_tx_active: int | None = None,
+    *,
+    doppler_axis: int = -1,
+    tx_axis: int = 1,
+    shifted: bool = True,
+) -> np.ndarray:
+    """Apply TDM-MIMO inter-chirp Doppler phase compensation in the Range-Doppler domain.
+
+    In TDM-MIMO, active transmitter ``m in {0, ..., N_tx - 1}`` fires ``m * T_period``
+    after Tx 0, introducing a Doppler-dependent phase shift
+    ``exp(+j * 2*pi * (m / N_tx) * f_norm)`` across the virtual array. Multiplying by
+    the conjugate phase restores coherent Angle-FFT beamforming for moving targets.
+    """
+    arr = np.asarray(rd_cube)
+    d_ax = doppler_axis % arr.ndim
+    t_ax = tx_axis % arr.ndim
+    if d_ax == t_ax:
+        raise ValueError(f"doppler_axis ({doppler_axis}) and tx_axis ({tx_axis}) must differ.")
+
+    n_tx = arr.shape[t_ax] if n_tx_active is None else int(n_tx_active)
+    if n_tx < 1:
+        raise ValueError(f"n_tx_active must be >= 1, got {n_tx}.")
+    if arr.shape[t_ax] != n_tx:
+        raise ValueError(
+            f"tx_axis length ({arr.shape[t_ax]}) does not match n_tx_active ({n_tx})."
+        )
+    if n_tx == 1:
+        return arr.copy()
+
+    n_d = arr.shape[d_ax]
+    f_norm = np.fft.fftfreq(n_d, d=1.0)
+    if shifted:
+        f_norm = np.fft.fftshift(f_norm)
+
+    tx_idx = np.arange(n_tx, dtype=np.float64)
+    t_shape = [1] * arr.ndim
+    d_shape = [1] * arr.ndim
+    t_shape[t_ax] = n_tx
+    d_shape[d_ax] = n_d
+    phase = -2.0 * np.pi * (tx_idx.reshape(t_shape) / float(n_tx)) * f_norm.reshape(d_shape)
+    return (arr * np.exp(1j * phase)).astype(arr.dtype, copy=False)
+
+
 def range_doppler_map(
     iq: np.ndarray,
     *,
@@ -178,6 +240,7 @@ def range_doppler_map(
     mti: bool = False,
     mti_method: MTIMethod = "mean_sub",
     tx_idx: int | None = None,
+    tx_indices: Sequence[int] | None = None,
     output: Literal["power", "magnitude", "db"] = "power",
 ) -> np.ndarray:
     """Compute a 2D Range-Doppler map of shape ``(N_range, N_doppler)``.
@@ -185,7 +248,7 @@ def range_doppler_map(
     Multi-antenna cubes are combined non-coherently (averaged power across antennas)
     so targets at any azimuth angle appear with full SNR.
     """
-    cube = _to_virtual_cube(iq, tx_idx=tx_idx)  # (N_ant, N_s, N_c)
+    cube = _to_virtual_cube(iq, tx_idx=tx_idx, tx_indices=tx_indices)  # (N_ant, N_s, N_c)
     if mti:
         cube = mti_filter(cube, axis=-1, method=mti_method)
     r_cube = range_fft(cube, n_fft=n_range_fft, window=range_window, axis=-2)
@@ -204,6 +267,7 @@ def range_angle_map(
     mti: bool = False,
     mti_method: MTIMethod = "mean_sub",
     tx_idx: int | None = None,
+    tx_indices: Sequence[int] | None = None,
     chirp_reduce: Literal["mean_power", "sum_power", "coherent_zero_doppler"] = "mean_power",
     output: Literal["power", "magnitude", "db"] = "power",
 ) -> np.ndarray:
@@ -215,7 +279,12 @@ def range_angle_map(
     3. Zero-padded Angle FFT (with ``fftshift``) across physical/virtual Rx antennas
     4. Non-coherent power averaging across chirps (``mean_power`` default)
     """
-    cube = _to_virtual_cube(iq, tx_idx=tx_idx)  # (N_ant, N_s, N_c)
+    if mti and mti_method == "mean_sub" and chirp_reduce == "coherent_zero_doppler":
+        raise ValueError(
+            "Cannot combine mti=True (mti_method='mean_sub') with "
+            "chirp_reduce='coherent_zero_doppler' because mean subtraction removes DC."
+        )
+    cube = _to_virtual_cube(iq, tx_idx=tx_idx, tx_indices=tx_indices)  # (N_ant, N_s, N_c)
     if mti:
         cube = mti_filter(cube, axis=-1, method=mti_method)
     r_cube = range_fft(cube, n_fft=n_range_fft, window=range_window, axis=-2)
@@ -246,6 +315,7 @@ def ca_cfar_2d(
     guard_cells: tuple[int, int] = (2, 2),
     training_cells: tuple[int, int] = (6, 6),
     pfa: float = 1e-4,
+    n_looks: int = 1,
     threshold_factor: float | None = None,
     min_power: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -260,8 +330,12 @@ def ca_cfar_2d(
     training_cells : tuple[int, int]
         Thickness ``(t_row, t_col)`` of training ring outside the guard region.
     pfa : float
-        Desired false-alarm probability (for exponential/chi-squared-2 power cells,
+        Desired false-alarm probability. Uses exact F-distribution thresholds for
+        ``n_looks``-averaged power cells (for ``n_looks=1``, reduces to
         ``alpha = N_train * (P_fa^(-1/N_train) - 1)``). Ignored if ``threshold_factor`` is set.
+    n_looks : int
+        Number of independent non-coherently averaged looks per power cell (e.g., ``N_chirps``
+        for a chirp-averaged Range-Angle map, or ``N_ant`` for a non-coherent Range-Doppler map).
     threshold_factor : float | None
         Optional explicit multiplier ``alpha`` applied to the estimated local noise mean.
     min_power : float
@@ -275,6 +349,9 @@ def ca_cfar_2d(
     pmap = np.asarray(power_map, dtype=np.float64)
     if pmap.ndim != 2:
         raise ValueError(f"power_map must be 2D, got shape {pmap.shape}.")
+    if int(n_looks) < 1:
+        raise ValueError(f"n_looks must be >= 1, got {n_looks}.")
+    looks = int(n_looks)
 
     gr, gc = int(guard_cells[0]), int(guard_cells[1])
     tr, tc = int(training_cells[0]), int(training_cells[1])
@@ -289,18 +366,31 @@ def ca_cfar_2d(
     inner_w = 2 * gc + 1
     n_outer = outer_h * outer_w
     n_inner = inner_h * inner_w
-    n_train = n_outer - n_inner
 
-    outer_sum = uniform_filter(pmap, size=(outer_h, outer_w), mode="reflect") * n_outer
-    inner_sum = uniform_filter(pmap, size=(inner_h, inner_w), mode="reflect") * n_inner
-    noise_mean = np.maximum((outer_sum - inner_sum) / n_train, 0.0)
+    # Zero-padded summation normalized by exact in-bounds training cell count (no border self-masking)
+    outer_sum = uniform_filter(pmap, size=(outer_h, outer_w), mode="constant", cval=0.0) * n_outer
+    inner_sum = uniform_filter(pmap, size=(inner_h, inner_w), mode="constant", cval=0.0) * n_inner
+    ones = np.ones(pmap.shape, dtype=np.float64)
+    valid_outer = np.rint(
+        uniform_filter(ones, size=(outer_h, outer_w), mode="constant", cval=0.0) * n_outer
+    )
+    valid_inner = np.rint(
+        uniform_filter(ones, size=(inner_h, inner_w), mode="constant", cval=0.0) * n_inner
+    )
+    valid_n_train = np.maximum(valid_outer - valid_inner, 1.0)
+    noise_mean = np.maximum((outer_sum - inner_sum) / valid_n_train, 0.0)
 
     if threshold_factor is not None:
-        alpha = float(threshold_factor)
+        alpha: np.ndarray | float = float(threshold_factor)
     else:
         if not (0.0 < pfa < 1.0):
             raise ValueError(f"pfa must lie in (0, 1), got {pfa}.")
-        alpha = float(n_train * (pfa ** (-1.0 / n_train) - 1.0))
+        unique_m, inv = np.unique(valid_n_train, return_inverse=True)
+        if looks == 1:
+            alpha_unique = unique_m * (pfa ** (-1.0 / unique_m) - 1.0)
+        else:
+            alpha_unique = sp_stats.f.isf(pfa, 2.0 * looks, 2.0 * looks * unique_m)
+        alpha = alpha_unique[inv].reshape(pmap.shape)
 
     threshold = np.maximum(alpha * noise_mean, float(min_power))
     detections = pmap > threshold
@@ -321,7 +411,7 @@ def velocity_axis_mps(
 ) -> np.ndarray:
     """Return physical Doppler radial velocity bins in m/s for ``doppler_fft``."""
     n_d = waveform.n_chirps if n_doppler_fft is None else int(n_doppler_fft)
-    freqs = np.fft.fftfreq(n_d, d=waveform.t_period)
+    freqs = np.fft.fftfreq(n_d, d=waveform.effective_t_period)
     if shift:
         freqs = np.fft.fftshift(freqs)
     return 0.5 * waveform.wavelength * freqs

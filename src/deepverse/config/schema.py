@@ -147,8 +147,11 @@ class RFImpairmentsConfig(BaseModel):
         description="Receiver noise figure in dB (e.g., ~12 dB for TI AWR2243).",
     )
     tx_power_dbm: float = Field(
-        default=12.0,
-        description="Transmitter output power in dBm (used for physical thermal budget scaling).",
+        default=30.0,
+        description=(
+            "Transmitter output power in dBm used to scale 1 W-normalized ray-tracing channels "
+            "to physical Watts (default 30.0 dBm = 1 W unit gain; e.g. 12.0 dBm for TI AWR2243)."
+        ),
     )
     antenna_gain_dbi: float = Field(
         default=0.0,
@@ -223,6 +226,10 @@ class OFDMConfig(BaseModel):
     rx_filter: bool = Field(
         default=False,
         description="Enable receiver pulse-shaping / LPF flag.",
+    )
+    centered_subcarriers: bool = Field(
+        default=False,
+        description="Center subcarrier frequencies around DC (-floor(K/2)..+floor((K-1)/2)).",
     )
 
     @model_validator(mode="after")
@@ -317,13 +324,14 @@ class FMCWConfig(BaseModel):
 
     @property
     def effective_t_period(self) -> float:
-        """Chirp repetition interval in seconds (T_period if set, else T_chirp)."""
-        return self.t_period if self.t_period is not None else self.t_chirp
+        """Chirp repetition interval in seconds (T_period if set, else adc_start_time + T_chirp)."""
+        min_ramp = self.adc_start_time + self.t_chirp
+        return self.t_period if self.t_period is not None else min_ramp
 
     @property
     def t_pause(self) -> float:
         """Idle/reset time between consecutive chirps in seconds."""
-        return self.effective_t_period - self.t_chirp
+        return max(0.0, self.effective_t_period - (self.adc_start_time + self.t_chirp))
 
     @property
     def bandwidth_hz(self) -> float:
@@ -332,10 +340,11 @@ class FMCWConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_timing(self) -> FMCWConfig:
-        if self.t_period is not None and self.t_period < self.t_chirp - 1e-15:
+        min_ramp = self.adc_start_time + self.t_chirp
+        if self.t_period is not None and self.t_period < min_ramp - 1e-15:
             raise ValueError(
-                f"t_period ({self.t_period:.6g} s) must be >= active chirp duration "
-                f"T_chirp = n_samples_per_chirp / fs ({self.t_chirp:.6g} s)."
+                f"t_period ({self.t_period:.6g} s) must be >= adc_start_time + T_chirp "
+                f"({min_ramp:.6g} s)."
             )
         if self.active_tx_mask is not None and not any(self.active_tx_mask):
             raise ValueError("active_tx_mask must enable at least one Tx element.")
