@@ -181,6 +181,26 @@ def test_legacy_matlab_config_hardening() -> None:
     assert cfg_dt31.sensors.lidar_ids == ["unit1_lidar1"]
 
 
+def test_dt31_deepsense_s31_preset_and_yaml_config() -> None:
+    """Verify hardware-calibrated DT31 <-> DeepSense S31 preset and drop-in YAML config."""
+    preset = dv.get_radar_preset("TI_AWR2243_DEEPSENSE_S31")
+    assert preset.carrier_freq == 77e9
+    assert preset.fmcw.chirp_slope == 8.014e12
+    assert preset.fmcw.fs == 6.2e6
+    assert np.isclose(preset.fmcw.t_period, 46.29e-6)
+    assert preset.rx_antenna.rotation == (0.0, 0.0, -57.2)
+    assert preset.impairments.antenna_gain_dbi == 10.0
+
+    repo_root = Path(__file__).resolve().parent.parent
+    yaml_cfg = dv.load_config(repo_root / "configs" / "dt31_deepsense_s31.yaml")
+    assert yaml_cfg.scenario == "DT31"
+    assert yaml_cfg.scenes is None
+    assert yaml_cfg.comm.bs_antenna.shape == (16, 4)
+    assert dv.Antenna.from_config(yaml_cfg.comm.bs_antenna).num_ports == 16
+    assert yaml_cfg.radar.carrier_freq == 77e9
+    assert yaml_cfg.radar.rx_antenna.phase_sign == -1
+
+
 # ---------------------------------------------------------------------------
 # 4. Packaging & top-level exports
 # ---------------------------------------------------------------------------

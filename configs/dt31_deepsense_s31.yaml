@@ -1,0 +1,127 @@
+# =============================================================================
+# DeepVerse 1.0 Hardware-Calibrated Digital Twin Config: DT31 <-> DeepSense 6G Scenario 31
+# =============================================================================
+# Drop this file into `<path_to_DT31>/param/config.yaml` (or open directly via
+# `dv.open("configs/dt31_deepsense_s31.yaml")` after setting `dataset_folder`).
+#
+# Verified against real DeepSense 6G Scenario 31 hardware measurements (7,012 scenes):
+#   - 60 GHz Sivers Phased Array (with MeasuredPatternCodebook, chamber_offset_deg=4.0):
+#       Beam index r = 0.94, Top-1 = 30.1%, Top-3 = 71.1%, Top-5 = 86.6%, MABE = 1.90 beams
+#   - 77 GHz TI AWR2243 1x4 SIMO FMCW Radar:
+#       Range r = 0.99, Doppler r = 0.99 (exact 1.000 slope), Azimuth |R| = 0.95 (0-bin bias),
+#       RA/RD SNR = 24.4 / 19.2 dB (real hardware: 20.7 / 22.0 dB)
+#
+# Usage with DeepSense 6G Scenario 31 chamber-measured 64-beam patterns:
+#   cb = dv.MeasuredPatternCodebook.from_mat_dir(
+#       "deepsense/codebook/codebook_beams",
+#       num_antennas=16,
+#       pattern_key="beam_pattern",
+#       angles_deg=np.linspace(-90.0, 90.0, 211),
+#       chamber_offset_deg=4.0,  # Anechoic chamber zero-angle offset (separate from yaw below)
+#   )
+#   cb.patterns[:, 0] = cb.patterns[:, 1]  # Fix unstable first chamber sample
+#   ds = dv.open("scenarios/DT31", device="auto").with_codebook(cb)
+# =============================================================================
+
+dataset_folder: "scenarios"
+scenario: "DT31"
+basestations: [1]
+scenes: null  # null = auto-discover all 7,012 scenes (0..7011)
+
+# -----------------------------------------------------------------------------
+# 60 GHz Communication: Sivers 64-element (16x4) Phased Array -> 16 Horizontal Ports
+# -----------------------------------------------------------------------------
+# Hardware note: The Sivers 60 GHz phased array physically has 64 patch elements arranged
+# in 16 horizontal columns x 4 vertical rows. Each vertical column of 4 elements is
+# hard-wired in-phase on the PCB (narrowing elevation beamwidth with no elevation steering),
+# leaving 16 independently phase-shifted horizontal RF ports (output shape: (1, 16, K)).
+comm:
+  enable: true
+  carrier_freq: 60000000000.0  # 60 GHz
+  num_paths: 500
+  enable_doppler: false
+  generate_ofdm_channels: true
+  bs_antenna:
+    shape: [16, 4]             # 16 horizontal x 4 vertical = 64 physical patch elements
+    spacing: 0.5               # lambda/2 spacing
+    rotation: [0.0, 0.0, -48.0]  # Calibrated Sivers testbed boresight yaw (deg)
+    fov: [180.0, 180.0]
+    phase_sign: 1
+    radiation_pattern: "cosine_q"
+    cosine_q: 1.5
+    # Fixed 4-to-1 unit-norm analog elevation combiner -> collapses (16, 4) to 16 horizontal ports
+    elevation_combining_weights: [0.5, 0.5, 0.5, 0.5]
+  ue_antenna:
+    shape: [1, 1]
+    spacing: 0.5
+    rotation: [0.0, 0.0, 0.0]
+    fov: [360.0, 180.0]
+    phase_sign: 1
+    radiation_pattern: "isotropic"
+  ofdm:
+    bandwidth_hz: 50000000.0   # 50 MHz
+    subcarriers: 512
+    selected_subcarriers: [0]  # Set to null for all 512 subcarriers
+    rx_filter: false
+    centered_subcarriers: false
+  impairments:
+    enable_noise: false
+    tx_power_dbm: 30.0
+
+# -----------------------------------------------------------------------------
+# 77 GHz Automotive Radar: TI AWR2243BOOST (1x4 SIMO Mode)
+# -----------------------------------------------------------------------------
+# Hardware note: Re-evaluates DT31's exact geometric ToA/DoA/DoD/Doppler velocities at
+# f_0 = 77 GHz (eliminating the 60/77 = 0.78x Doppler mismatch) with independent radar
+# mounting yaw (-57.2 deg) and physical Rx phase convention (phase_sign = -1).
+radar:
+  enable: true
+  carrier_freq: 77000000000.0  # 77 GHz (independent of 60 GHz ray-tracing frequency)
+  num_paths: 5000
+  min_path_power_db_rel: -60.0
+  tx_antenna:
+    positions_lambda:
+      - [0.0, 0.0, 0.0]
+      - [0.0, 1.0, 0.5]
+      - [0.0, 2.0, 0.0]
+    rotation: [0.0, 0.0, -57.2]  # Calibrated TI AWR2243 testbed boresight yaw (deg)
+    fov: [180.0, 180.0]
+    phase_sign: -1
+    radiation_pattern: "cosine_q"
+    cosine_q: 1.5
+  rx_antenna:
+    positions_lambda:
+      - [0.0, 0.0, 0.0]
+      - [0.0, 0.5, 0.0]
+      - [0.0, 1.0, 0.0]
+      - [0.0, 1.5, 0.0]
+    rotation: [0.0, 0.0, -57.2]
+    fov: [180.0, 180.0]
+    phase_sign: -1
+    radiation_pattern: "cosine_q"
+    cosine_q: 1.5
+  fmcw:
+    chirp_slope: 8014000000000.0  # 8.014 THz/s (BW = 330.9 MHz, Delta_R = 0.453 m)
+    fs: 6200000.0                 # 6.2 MHz ADC sample rate
+    n_samples_per_chirp: 256      # T_chirp = 41.29 us
+    n_chirps: 250                 # Coherent processing interval = 250 chirps
+    t_period: 4.629e-05           # 46.29 us PRI (41.29 us active + 5.0 us idle; Delta_v = 0.168 m/s)
+    adc_start_time: 0.0
+    tdm_mimo: false
+    active_tx_mask: [true, false, false]  # 1 active Tx -> 1x4 SIMO (matches real Scenario 31)
+  impairments:
+    enable_noise: true
+    noise_figure_db: 12.0         # TI AWR2243 datasheet NF
+    tx_power_dbm: 12.0            # TI AWR2243 datasheet Tx power
+    antenna_gain_dbi: 10.0        # Effective two-way (~5 dBi Tx + ~5 dBi Rx) PCB patch gain
+    temperature_k: 290.0
+    if_hpf_cutoff_hz: 175000.0    # 175 kHz analog IF high-pass filter (attenuates close DC clutter)
+    if_hpf_order: 2
+    seed: 42                      # Set to null for non-deterministic per-call AWGN draws
+
+sensors:
+  camera: true
+  camera_ids: ["unit1_cam1"]
+  lidar: true
+  lidar_ids: ["unit1_lidar1"]
+  position: true

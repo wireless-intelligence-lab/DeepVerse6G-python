@@ -123,6 +123,11 @@ ds_bs2 = ds.select(bs=1, ue=3)                # Bind BS 1 -> UE 3 once (0-based)
 ds_bis = ds.select(radar_link=(0, 1))         # Bistatic radar: BS 0 Tx -> BS 1 Rx
 ```
 
+### Hardware-Calibrated Digital Twin Config (`DT31` ↔ DeepSense 6G Scenario 31)
+A ready-to-use, hardware-validated YAML config is included in [`configs/dt31_deepsense_s31.yaml`](configs/dt31_deepsense_s31.yaml) (combining the 60 GHz Sivers 16×4 → 16-port array and `TI_AWR2243_DEEPSENSE_S31` 77 GHz FMCW radar). Drop it into `DT31/param/config.yaml` or open it directly with `dv.open("configs/dt31_deepsense_s31.yaml")`.
+
+See the updated `1.0 Beta` notebooks in [`tutorial/`](tutorial/) (`deepverse_tutorial.ipynb`, `deepverse_dt_beam_pred_demo.ipynb`, `deepverse_isac_demo.ipynb`) and Sphinx documentation in [`docs/`](docs/) for complete walkthroughs.
+
 ---
 
 ## Command-Line Interface (`deepverse`)

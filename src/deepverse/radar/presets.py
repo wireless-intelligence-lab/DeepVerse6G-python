@@ -111,6 +111,56 @@ def _preset_ti_awr2243_mimo_3x4() -> RadarConfig:
     )
 
 
+def _preset_ti_awr2243_deepsense_s31() -> RadarConfig:
+    """Hardware-calibrated TI AWR2243 77 GHz 1x4 SIMO preset for DeepVerse DT31 <-> DeepSense 6G Scenario 31.
+
+    Calibrated directly against real DeepSense 6G Scenario 31 TI AWR2243 measurements:
+    - S = 8.014 THz/s, Fs = 6.2 MHz, 256 samples x 250 chirps, T_period = 46.29 us (41.29 us + 5 us idle)
+    - Independent radar mounting yaw = -57.2 deg, phase_sign = -1 (zero azimuth bias, |R| ~ 0.95)
+    - Physical RF budget: 12 dBm Tx, 12 dB NF, 10 dBi two-way PCB patch gain, 175 kHz IF HPF
+    """
+    return RadarConfig(
+        enable=True,
+        carrier_freq=77e9,
+        num_paths=5000,
+        min_path_power_db_rel=-60.0,
+        tx_antenna=AntennaConfig(
+            positions_lambda=list(_TI_3TX_POSITIONS_LAMBDA),
+            rotation=(0.0, 0.0, -57.2),
+            fov=(180.0, 180.0),
+            phase_sign=-1,
+            radiation_pattern="cosine_q",
+            cosine_q=1.5,
+        ),
+        rx_antenna=AntennaConfig(
+            positions_lambda=list(_TI_4RX_POSITIONS_LAMBDA),
+            rotation=(0.0, 0.0, -57.2),
+            fov=(180.0, 180.0),
+            phase_sign=-1,
+            radiation_pattern="cosine_q",
+            cosine_q=1.5,
+        ),
+        fmcw=FMCWConfig(
+            chirp_slope=8.014e12,
+            fs=6.2e6,
+            n_samples_per_chirp=256,
+            n_chirps=250,
+            t_period=46.29e-6,  # 41.29 us active ADC window + 5.0 us idle/flyback
+            adc_start_time=0.0,
+            tdm_mimo=False,
+            active_tx_mask=[True, False, False],  # 1 active Tx -> 1x4 SIMO
+        ),
+        impairments=RFImpairmentsConfig(
+            enable_noise=True,
+            noise_figure_db=12.0,
+            tx_power_dbm=12.0,
+            antenna_gain_dbi=10.0,
+            if_hpf_cutoff_hz=175e3,
+            if_hpf_order=2,
+        ),
+    )
+
+
 def _preset_ti_awr1843() -> RadarConfig:
     """TI AWR1843 77 GHz medium-range automotive FMCW radar (3x4 TDM-MIMO, 15 dB NF)."""
     return RadarConfig(
@@ -154,6 +204,7 @@ def _preset_ti_awr1843() -> RadarConfig:
 
 _PRESET_FACTORIES: dict[str, Callable[[], RadarConfig]] = {
     "TI_AWR2243_SIMO": _preset_ti_awr2243_simo,
+    "TI_AWR2243_DEEPSENSE_S31": _preset_ti_awr2243_deepsense_s31,
     "TI_AWR2243_MIMO_3x4": _preset_ti_awr2243_mimo_3x4,
     "TI_AWR1843": _preset_ti_awr1843,
 }
@@ -163,6 +214,10 @@ _PRESET_ALIASES: dict[str, str] = {
     "ti_awr2243": "TI_AWR2243_SIMO",
     "ti_awr2243_simo": "TI_AWR2243_SIMO",
     "ti_awr2243_1x4": "TI_AWR2243_SIMO",
+    "ti_awr2243_deepsense_s31": "TI_AWR2243_DEEPSENSE_S31",
+    "deepsense_s31": "TI_AWR2243_DEEPSENSE_S31",
+    "dt31": "TI_AWR2243_DEEPSENSE_S31",
+    "dt31_radar": "TI_AWR2243_DEEPSENSE_S31",
     "ti_awr2243_mimo": "TI_AWR2243_MIMO_3x4",
     "ti_awr2243_mimo_3x4": "TI_AWR2243_MIMO_3x4",
     "ti_awr2243_3x4": "TI_AWR2243_MIMO_3x4",

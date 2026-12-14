@@ -1,11 +1,13 @@
-Modules
-=======
+API Reference
+=============
 
 .. toctree::
    :maxdepth: 2
 
    deepverse.datasets
-   deepverse.parameter
-   deepverse.scenario
-   deepverse.visualizers
-   deepverse.wireless
+   deepverse.config
+   deepverse.physics
+   deepverse.radar
+   deepverse.comm
+   deepverse.io
+   deepverse.sensors
