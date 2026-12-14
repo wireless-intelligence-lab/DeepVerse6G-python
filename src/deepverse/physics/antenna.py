@@ -19,7 +19,12 @@ import numpy as np
 
 from ..config.schema import AntennaConfig, RadiationPatternType, resolve_antenna_configs
 from .constants import db_to_linear
-from .coordinates import rotate_spherical_angles, spherical_to_cartesian
+from .coordinates import (
+    cartesian_to_spherical,
+    gcs_to_lcs_rotation,
+    rotate_spherical_angles,
+    spherical_to_cartesian,
+)
 
 PatternFn = Callable[[np.ndarray, np.ndarray], np.ndarray]
 
@@ -99,6 +104,12 @@ class Antenna:
         self.rotation: tuple[float, float, float] | None = (
             None if rotation is None else (float(rotation[0]), float(rotation[1]), float(rotation[2]))
         )
+        if self.rotation is not None and any(a != 0.0 for a in self.rotation):
+            self._rot_matrix_T: np.ndarray | None = (
+                gcs_to_lcs_rotation(*self.rotation).as_matrix().T.copy()
+            )
+        else:
+            self._rot_matrix_T = None
         self.fov: tuple[float, float] | None = (
             None if fov is None else (float(fov[0]), float(fov[1]))
         )
@@ -166,7 +177,19 @@ class Antenna:
         phi: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Transform global spherical angles ``(theta, phi)`` (radians) into this antenna's LCS."""
-        return rotate_spherical_angles(theta, phi, self.rotation)
+        theta_arr = np.asarray(theta, dtype=np.float64)
+        phi_arr = np.asarray(phi, dtype=np.float64)
+        if self._rot_matrix_T is None:
+            return theta_arr.copy(), phi_arr.copy()
+        orig_shape = np.broadcast_shapes(theta_arr.shape, phi_arr.shape)
+        if int(np.prod(orig_shape)) == 0:
+            return np.empty(orig_shape, dtype=np.float64), np.empty(orig_shape, dtype=np.float64)
+        u_gcs = spherical_to_cartesian(
+            np.broadcast_to(theta_arr, orig_shape),
+            np.broadcast_to(phi_arr, orig_shape),
+        )
+        u_lcs = u_gcs @ self._rot_matrix_T
+        return cartesian_to_spherical(u_lcs)
 
     def is_in_fov(self, theta: np.ndarray, phi: np.ndarray) -> np.ndarray:
         """Return boolean mask of local angles ``(theta, phi)`` (radians) inside the antenna FoV."""

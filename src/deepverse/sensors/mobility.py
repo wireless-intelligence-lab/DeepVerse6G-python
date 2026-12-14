@@ -1,9 +1,14 @@
-"""Lazy moving-object trajectory, velocity, and bounding-box loader for DeepVerse."""
+"""Lazy moving-object trajectory, velocity, and bounding-box loader for DeepVerse.
+
+Uses compact Struct-of-Arrays (SoA) NumPy storage internally (~20x lower RAM than
+per-frame Python object dicts) with thread-safe lazy loading.
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 import numpy as np
@@ -40,7 +45,7 @@ def _as_vec3(val: Any, default: float = 0.0) -> np.ndarray:
 
 
 class MobilityLoader:
-    """Lazy loader for DeepVerse ``mobility.mat`` dynamic object trajectories."""
+    """Thread-safe lazy SoA loader for DeepVerse ``mobility.mat`` dynamic object trajectories."""
 
     def __init__(self, catalog: ScenarioCatalog) -> None:
         self.catalog = catalog
@@ -49,9 +54,22 @@ class MobilityLoader:
             if catalog.mobility_file is None
             else (catalog.scenario_root / catalog.mobility_file)
         )
+        self._lock = Lock()
         self._loaded: bool = False
-        self._by_scene: dict[int, list[ObjectState]] = {}
-        self._by_object: dict[int, dict[int, ObjectState]] = {}
+
+        # Compact Struct-of-Arrays (SoA) buffers
+        self._object_ids: np.ndarray = np.empty(0, dtype=np.int64)
+        self._scene_indices: np.ndarray = np.empty(0, dtype=np.int64)
+        self._type_indices: np.ndarray = np.empty(0, dtype=np.int32)
+        self._type_names: list[str] = []
+        self._positions: np.ndarray = np.empty((0, 3), dtype=np.float64)
+        self._velocities: np.ndarray = np.empty((0, 3), dtype=np.float64)
+        self._rotations: np.ndarray = np.empty((0, 3), dtype=np.float64)
+        self._dimensions: np.ndarray = np.empty((0, 3), dtype=np.float64)
+        self._extras: dict[int, dict[str, Any]] = {}
+        self._scene_slices: dict[int, tuple[int, int]] = {}
+        self._object_rows: dict[int, np.ndarray] = {}
+        self._obj_scene_row: dict[tuple[int, int], int] = {}
 
     @property
     def available(self) -> bool:
@@ -60,93 +78,150 @@ class MobilityLoader:
     def _ensure_loaded(self) -> None:
         if self._loaded:
             return
-        self._loaded = True
-        if not self.available or self._mat_path is None:
-            return
+        with self._lock:
+            if self._loaded:
+                return
+            if not self.available or self._mat_path is None:
+                self._loaded = True
+                return
 
-        mat = scipy.io.loadmat(self._mat_path, simplify_cells=True)
-        raw_types = mat.get("object_info", [])
-        if isinstance(raw_types, dict):
-            raw_types = [raw_types]
-        type_map: dict[Any, dict[str, Any]] = {}
-        for item in raw_types:
-            if isinstance(item, dict) and "id" in item:
-                type_map[item["id"]] = item
+            mat = scipy.io.loadmat(self._mat_path, simplify_cells=True)
+            raw_types = mat.get("object_info", [])
+            if isinstance(raw_types, dict):
+                raw_types = [raw_types]
+            type_map: dict[Any, dict[str, Any]] = {}
+            for item in raw_types:
+                if isinstance(item, dict) and "id" in item:
+                    type_map[item["id"]] = item
 
-        raw_scenes = mat.get("scene", [])
-        if isinstance(raw_scenes, dict):
-            raw_scenes = [raw_scenes]
+            raw_scenes = mat.get("scene", [])
+            if isinstance(raw_scenes, dict):
+                raw_scenes = [raw_scenes]
 
-        for t, sample in enumerate(raw_scenes):
-            if not isinstance(sample, dict):
-                continue
-            objs = sample.get("objects", [])
-            if isinstance(objs, dict):
-                objs = [objs]
-            elif objs is None:
-                objs = []
+            known = {"id", "type", "location", "position", "velocity", "rotation", "dimensions"}
+            oids: list[int] = []
+            sidxs: list[int] = []
+            tidxs: list[int] = []
+            type_name_to_idx: dict[str, int] = {}
+            type_names: list[str] = []
+            positions: list[np.ndarray] = []
+            velocities: list[np.ndarray] = []
+            rotations: list[np.ndarray] = []
+            dimensions: list[np.ndarray] = []
+            extras: dict[int, dict[str, Any]] = {}
+            scene_slices: dict[int, tuple[int, int]] = {}
+            obj_rows_list: dict[int, list[int]] = {}
+            obj_scene_row: dict[tuple[int, int], int] = {}
 
-            states: list[ObjectState] = []
-            for obj in objs:
-                if not isinstance(obj, dict) or "id" not in obj:
+            for t, sample in enumerate(raw_scenes):
+                if not isinstance(sample, dict):
                     continue
-                oid = int(obj["id"])
-                type_info = type_map.get(obj.get("type"), {})
-                type_name = str(type_info.get("name", obj.get("type", "unknown")))
-                dims = _as_vec3(
-                    obj.get("dimensions", type_info.get("dimensions")),
-                    default=0.0,
-                )
-                pos = _as_vec3(obj.get("location", obj.get("position")))
-                vel = _as_vec3(obj.get("velocity"))
-                rot = _as_vec3(obj.get("rotation"))
+                objs = sample.get("objects", [])
+                if isinstance(objs, dict):
+                    objs = [objs]
+                elif objs is None:
+                    objs = []
 
-                known = {"id", "type", "location", "position", "velocity", "rotation", "dimensions"}
-                extra = {k: v for k, v in obj.items() if k not in known}
-                st = ObjectState(
-                    object_id=oid,
-                    scene_idx=t,
-                    object_type=type_name,
-                    position=pos,
-                    velocity=vel,
-                    rotation=rot,
-                    dimensions=dims,
-                    extra=extra,
-                )
-                states.append(st)
-                self._by_object.setdefault(oid, {})[t] = st
+                start_row = len(oids)
+                for obj in objs:
+                    if not isinstance(obj, dict) or "id" not in obj:
+                        continue
+                    row = len(oids)
+                    oid = int(obj["id"])
+                    type_info = type_map.get(obj.get("type"), {})
+                    type_name = str(type_info.get("name", obj.get("type", "unknown")))
+                    t_i = type_name_to_idx.get(type_name)
+                    if t_i is None:
+                        t_i = len(type_names)
+                        type_name_to_idx[type_name] = t_i
+                        type_names.append(type_name)
 
-            self._by_scene[t] = states
+                    oids.append(oid)
+                    sidxs.append(t)
+                    tidxs.append(t_i)
+                    positions.append(_as_vec3(obj.get("location", obj.get("position"))))
+                    velocities.append(_as_vec3(obj.get("velocity")))
+                    rotations.append(_as_vec3(obj.get("rotation")))
+                    dimensions.append(
+                        _as_vec3(obj.get("dimensions", type_info.get("dimensions")), default=0.0)
+                    )
+                    extra = {k: v for k, v in obj.items() if k not in known}
+                    if extra:
+                        extras[row] = extra
+
+                    obj_rows_list.setdefault(oid, []).append(row)
+                    obj_scene_row[(oid, t)] = row
+
+                scene_slices[t] = (start_row, len(oids))
+
+            if oids:
+                self._object_ids = np.asarray(oids, dtype=np.int64)
+                self._scene_indices = np.asarray(sidxs, dtype=np.int64)
+                self._type_indices = np.asarray(tidxs, dtype=np.int32)
+                self._type_names = type_names
+                self._positions = np.stack(positions, axis=0)
+                self._velocities = np.stack(velocities, axis=0)
+                self._rotations = np.stack(rotations, axis=0)
+                self._dimensions = np.stack(dimensions, axis=0)
+                self._extras = extras
+                self._scene_slices = scene_slices
+                self._object_rows = {
+                    oid: np.asarray(rows, dtype=np.int64) for oid, rows in obj_rows_list.items()
+                }
+                self._obj_scene_row = obj_scene_row
+
+            self._loaded = True
+
+    def _row_to_state(self, row: int) -> ObjectState:
+        return ObjectState(
+            object_id=int(self._object_ids[row]),
+            scene_idx=int(self._scene_indices[row]),
+            object_type=self._type_names[int(self._type_indices[row])],
+            position=self._positions[row].copy(),
+            velocity=self._velocities[row].copy(),
+            rotation=self._rotations[row].copy(),
+            dimensions=self._dimensions[row].copy(),
+            extra=dict(self._extras.get(row, {})),
+        )
 
     @property
     def object_ids(self) -> list[int]:
         """Sorted list of all moving object IDs in the scenario."""
         self._ensure_loaded()
-        return sorted(self._by_object.keys())
+        return sorted(self._object_rows.keys())
 
     def get_scene(self, scene_idx: int) -> list[ObjectState]:
         """Return states of all moving objects present at ``scene_idx``."""
         self._ensure_loaded()
-        return list(self._by_scene.get(int(scene_idx), []))
+        bounds = self._scene_slices.get(int(scene_idx))
+        if bounds is None:
+            return []
+        start, end = bounds
+        return [self._row_to_state(r) for r in range(start, end)]
 
     def get_object(self, object_id: int, scene_idx: int) -> ObjectState:
         """Return the ``ObjectState`` for ``object_id`` at ``scene_idx``."""
         self._ensure_loaded()
         oid = int(object_id)
-        if oid not in self._by_object:
+        if oid not in self._object_rows:
             raise KeyError(f"Unknown object_id {oid}. Available: {self.object_ids}.")
         sidx = int(scene_idx)
-        if sidx not in self._by_object[oid]:
+        row = self._obj_scene_row.get((oid, sidx))
+        if row is None:
             raise KeyError(f"Object {oid} is not present at scene_idx={sidx}.")
-        return self._by_object[oid][sidx]
+        return self._row_to_state(row)
 
     def trajectory(self, object_id: int) -> tuple[np.ndarray, np.ndarray]:
         """Return ``(scene_indices, positions_xyz)`` for ``object_id`` across all visible scenes."""
         self._ensure_loaded()
         oid = int(object_id)
-        if oid not in self._by_object:
+        rows = self._object_rows.get(oid)
+        if rows is None:
             raise KeyError(f"Unknown object_id {oid}. Available: {self.object_ids}.")
-        items = sorted(self._by_object[oid].items(), key=lambda kv: kv[0])
-        scenes = np.array([k for k, _ in items], dtype=np.int64)
-        positions = np.stack([v.position for _, v in items], axis=0)
+        scenes = self._scene_indices[rows].copy()
+        positions = self._positions[rows].copy()
+        if scenes.size > 1 and np.any(scenes[1:] < scenes[:-1]):
+            order = np.argsort(scenes)
+            scenes = scenes[order]
+            positions = positions[order]
         return scenes, positions

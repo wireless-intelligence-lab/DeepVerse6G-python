@@ -18,7 +18,7 @@ import numpy as np
 from ..config.schema import CommConfig, RFImpairmentsConfig
 from ..physics.antenna import Antenna
 from ..physics.backend import BackendName, require_torch, resolve_backend_and_device
-from ..physics.impairments import apply_rf_impairments
+from ..physics.impairments import apply_rf_impairments, apply_rf_impairments_torch
 from ..physics.paths import Paths
 
 
@@ -231,19 +231,14 @@ class OFDMChannel:
         if self.backend == "torch":
             ch_t = self._generate_torch(local_paths, time_offset=time_offset)
             if self.impairments is not None:
-                ch_np = apply_rf_impairments(
-                    ch_t.detach().cpu().numpy(),
+                ch_t = apply_rf_impairments_torch(
+                    ch_t,
                     self.impairments,
                     fs_hz=subcarrier_bw,
                     fast_time_axis=-1,
                     slow_time_axis=None,
                     rng=rng,
                 )
-                self.coeffs = ch_np
-                if return_torch:
-                    torch = require_torch()
-                    return torch.as_tensor(ch_np, device=self.device)
-                return ch_np
 
             if return_torch:
                 self.coeffs = ch_t

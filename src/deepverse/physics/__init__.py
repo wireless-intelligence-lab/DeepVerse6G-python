@@ -31,6 +31,7 @@ from .impairments import (
     apply_if_highpass_filter,
     apply_lo_phase_noise,
     apply_rf_impairments,
+    apply_rf_impairments_torch,
     compute_thermal_noise_sigma,
     generate_complex_awgn,
 )
@@ -52,6 +53,7 @@ __all__ = [
     "apply_if_highpass_filter",
     "apply_lo_phase_noise",
     "apply_rf_impairments",
+    "apply_rf_impairments_torch",
     "cartesian_to_spherical",
     "compute_thermal_noise_sigma",
     "create_antennas",

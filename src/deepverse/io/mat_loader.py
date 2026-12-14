@@ -8,8 +8,8 @@ during GPU synthesis.
 
 from __future__ import annotations
 
-from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from collections import OrderedDict, deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
@@ -103,7 +103,7 @@ def raydata_matrix_to_paths(
     - 8: Doppler_vel (m/s, optional)
     - 9: Doppler_acc (m/s^2, optional)
     """
-    mat = np.asarray(path_matrix, dtype=np.float64)
+    mat = np.ascontiguousarray(path_matrix, dtype=np.float64)
     if mat.size == 0 or mat.shape[1] == 0:
         empty = np.empty(0, dtype=np.float64)
         return Paths(
@@ -126,8 +126,8 @@ def raydata_matrix_to_paths(
             f"Expected ray-tracing path matrix with >= 8 feature rows, got shape {mat.shape}."
         )
 
-    if max_num_paths is not None:
-        mat = mat[:, : min(int(max_num_paths), mat.shape[1])]
+    if max_num_paths is not None and int(max_num_paths) < mat.shape[1]:
+        mat = np.ascontiguousarray(mat[:, : int(max_num_paths)])
 
     has_doppler = mat.shape[0] >= 10
     los_raw = mat[7]
@@ -173,11 +173,13 @@ class MatPathReader:
             self.power_normalization_db = float(power_normalization_db)
         self._cache_maxsize: int = max(0, int(cache_maxsize))
         self._cache: OrderedDict[tuple[LinkType, int, int, int, int | None], LinkData] = OrderedDict()
+        self._tx_loc_cache: dict[tuple[int, int], np.ndarray] = {}
         self._lock = Lock()
 
     def clear_cache(self) -> None:
         with self._lock:
             self._cache.clear()
+            self._tx_loc_cache.clear()
 
     def _cache_get(
         self, key: tuple[LinkType, int, int, int, int | None]
@@ -216,13 +218,24 @@ class MatPathReader:
         scene_id: int,
         tx_bs_0based: int,
     ) -> np.ndarray:
+        cache_key = (int(scene_id), int(tx_bs_0based))
         if "tx_loc" in mat and np.asarray(mat["tx_loc"]).size >= 3:
-            return np.asarray(mat["tx_loc"], dtype=np.float64).reshape(-1)[:3].copy()
+            loc = np.asarray(mat["tx_loc"], dtype=np.float64).reshape(-1)[:3].copy()
+            with self._lock:
+                self._tx_loc_cache[cache_key] = loc
+            return loc
+        with self._lock:
+            cached = self._tx_loc_cache.get(cache_key)
+        if cached is not None:
+            return cached.copy()
         bs_mat_path = self.catalog.bs_bs_mat_path(scene_id, tx_bs_0based)
         if bs_mat_path.is_file():
             bs_mat = scipy.io.loadmat(bs_mat_path, variable_names=["rx_locs"])
             if "rx_locs" in bs_mat:
-                return np.asarray(bs_mat["rx_locs"], dtype=np.float64)[tx_bs_0based, :3].copy()
+                loc = np.asarray(bs_mat["rx_locs"], dtype=np.float64)[tx_bs_0based, :3].copy()
+                with self._lock:
+                    self._tx_loc_cache[cache_key] = loc
+                return loc.copy()
         return np.full(3, np.nan, dtype=np.float64)
 
     def load_bs_bs(
@@ -340,6 +353,100 @@ class MatPathReader:
             return self.load_bs_ue(scene_id, tx_bs=tx_idx, ue_idx=rx_idx, max_num_paths=max_num_paths)
         raise ValueError(f"Unknown link_type {link_type!r}; expected 'bs-bs' or 'bs-ue'.")
 
+    def load_scene_links(
+        self,
+        scene_id: int,
+        links: Iterable[tuple[LinkType, int, int]],
+        *,
+        max_num_paths: int | None = None,
+    ) -> dict[tuple[LinkType, int, int], LinkData]:
+        """Load multiple links for a single scene, reading each underlying ``.mat`` file ONCE."""
+        sid = int(scene_id)
+        results: dict[tuple[LinkType, int, int], LinkData] = {}
+
+        bs_bs_groups: dict[int, list[int]] = {}
+        bs_ue_groups: dict[tuple[Path, int, int], list[int]] = {}
+
+        for lt, tx, rx in links:
+            tx_i, rx_i = int(tx), int(rx)
+            if lt == "bs-bs":
+                bs_bs_groups.setdefault(tx_i, []).append(rx_i)
+            elif lt == "bs-ue":
+                mat_path, ue_start = self.catalog.bs_ue_mat_path(sid, tx_i, rx_i)
+                bs_ue_groups.setdefault((mat_path, tx_i, int(ue_start)), []).append(rx_i)
+            else:
+                raise ValueError(f"Unknown link_type {lt!r}; expected 'bs-bs' or 'bs-ue'.")
+
+        # 1. Read each BS-BS .mat file ONCE (also caches tx_loc for BS-UE files!)
+        for tx_i, rx_list in bs_bs_groups.items():
+            mat_path = self.catalog.bs_bs_mat_path(sid, tx_i)
+            if not mat_path.is_file():
+                raise FileNotFoundError(f"BS-BS ray-tracing file not found: {mat_path}")
+            mat = scipy.io.loadmat(mat_path, variable_names=["channels", "rx_locs", "tx_loc"])
+            if "tx_loc" in mat and np.asarray(mat["tx_loc"]).size >= 3:
+                tx_loc = np.asarray(mat["tx_loc"], dtype=np.float64).reshape(-1)[:3].copy()
+            elif "rx_locs" in mat:
+                tx_loc = np.asarray(mat["rx_locs"], dtype=np.float64)[tx_i, :3].copy()
+            else:
+                tx_loc = np.full(3, np.nan, dtype=np.float64)
+            with self._lock:
+                self._tx_loc_cache[(sid, tx_i)] = tx_loc.copy()
+
+            channels_obj = mat["channels"]
+            rx_locs = mat["rx_locs"]
+            for rx_i in rx_list:
+                path_matrix = _unwrap_channel_matrix(channels_obj, rx_i)
+                paths = raydata_matrix_to_paths(
+                    path_matrix,
+                    carrier_freq=self.carrier_freq,
+                    max_num_paths=max_num_paths,
+                    power_normalization_db=self.power_normalization_db,
+                )
+                rx_loc, dist, pl = self._extract_rx_meta(rx_locs, rx_i)
+                results[("bs-bs", tx_i, rx_i)] = LinkData(
+                    scene_id=sid,
+                    tx_idx=tx_i,
+                    rx_idx=rx_i,
+                    link_type="bs-bs",
+                    paths=paths,
+                    tx_loc=tx_loc.copy(),
+                    rx_loc=rx_loc,
+                    distance=dist,
+                    pathloss_db=pl,
+                )
+
+        # 2. Read each BS-UE .mat file ONCE
+        for (mat_path, tx_i, ue_start), ue_list in bs_ue_groups.items():
+            if not mat_path.is_file():
+                raise FileNotFoundError(f"BS-UE ray-tracing file not found: {mat_path}")
+            mat = scipy.io.loadmat(mat_path, variable_names=["channels", "rx_locs", "tx_loc"])
+            tx_loc = self._extract_tx_loc(mat, sid, tx_i)
+            channels_obj = mat["channels"]
+            rx_locs = mat["rx_locs"]
+            for ue_i in ue_list:
+                local_idx = ue_i - ue_start
+                path_matrix = _unwrap_channel_matrix(channels_obj, local_idx)
+                paths = raydata_matrix_to_paths(
+                    path_matrix,
+                    carrier_freq=self.carrier_freq,
+                    max_num_paths=max_num_paths,
+                    power_normalization_db=self.power_normalization_db,
+                )
+                rx_loc, dist, pl = self._extract_rx_meta(rx_locs, local_idx)
+                results[("bs-ue", tx_i, ue_i)] = LinkData(
+                    scene_id=sid,
+                    tx_idx=tx_i,
+                    rx_idx=ue_i,
+                    link_type="bs-ue",
+                    paths=paths,
+                    tx_loc=tx_loc.copy(),
+                    rx_loc=rx_loc,
+                    distance=dist,
+                    pathloss_db=pl,
+                )
+
+        return results
+
     def iter_prefetch(
         self,
         scene_ids: Iterable[int],
@@ -349,13 +456,12 @@ class MatPathReader:
         rx_idx: int = 0,
         max_num_paths: int | None = None,
         num_workers: int = 4,
+        max_prefetch: int | None = None,
     ) -> Iterator[LinkData]:
-        """Stream ``LinkData`` in order using background threads to overlap `.mat` I/O with compute."""
-        ids = list(scene_ids)
-        if not ids:
-            return
-        if num_workers <= 1 or len(ids) == 1:
-            for sid in ids:
+        """Stream ``LinkData`` in order with bounded sliding-window background prefetching."""
+        it = iter(scene_ids)
+        if num_workers <= 1:
+            for sid in it:
                 yield self.load_link(
                     sid,
                     link_type=link_type,
@@ -364,6 +470,9 @@ class MatPathReader:
                     max_num_paths=max_num_paths,
                 )
             return
+
+        workers = int(num_workers)
+        window = max(1, 2 * workers if max_prefetch is None else int(max_prefetch))
 
         def _load(sid: int) -> LinkData:
             return self.load_link(
@@ -374,5 +483,20 @@ class MatPathReader:
                 max_num_paths=max_num_paths,
             )
 
-        with ThreadPoolExecutor(max_workers=int(num_workers)) as pool:
-            yield from pool.map(_load, ids)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            pending: deque[Future[LinkData]] = deque()
+            for _ in range(window):
+                try:
+                    sid = next(it)
+                except StopIteration:
+                    break
+                pending.append(pool.submit(_load, sid))
+
+            while pending:
+                fut = pending.popleft()
+                try:
+                    nxt = next(it)
+                    pending.append(pool.submit(_load, nxt))
+                except StopIteration:
+                    pass
+                yield fut.result()

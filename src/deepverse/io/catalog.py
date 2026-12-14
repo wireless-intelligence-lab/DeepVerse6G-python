@@ -147,12 +147,13 @@ class ScenarioCatalog:
                     return cand, span.ue_start
         # Dynamic CARLA scenes may have varying UE counts per scene -> scan this scene dir once
         if scene_path.is_dir():
-            for entry in os.scandir(scene_path):
-                m = _BS_UE_FILE_RE.match(entry.name)
-                if m and int(m.group(1)) - 1 == tx_bs_0based:
-                    start, end = int(m.group(2)), int(m.group(3))
-                    if start <= ue_idx <= end:
-                        return Path(entry.path), start
+            with os.scandir(scene_path) as it:
+                for entry in it:
+                    m = _BS_UE_FILE_RE.match(entry.name)
+                    if m and int(m.group(1)) - 1 == tx_bs_0based:
+                        start, end = int(m.group(2)), int(m.group(3))
+                        if start <= ue_idx <= end:
+                            return Path(entry.path), start
         raise FileNotFoundError(
             f"No BS{tx_bs_0based + 1}_UE_*.mat file covering ue_idx={ue_idx} "
             f"in scene_{scene_id} ({scene_path})."
@@ -296,7 +297,10 @@ class ScenarioCatalog:
                     cur = nxt
                     continue
                 if cur.is_dir():
-                    match = next((e.path for e in os.scandir(cur) if e.name.lower() == part.lower()), None)
+                    with os.scandir(cur) as it:
+                        match = next(
+                            (e.path for e in it if e.name.lower() == part.lower()), None
+                        )
                     if match is not None:
                         cur = Path(match)
                         continue
@@ -415,7 +419,8 @@ class ScenarioCatalog:
         s_dir = self.scenario_root / entry.directory
         if not s_dir.is_dir():
             return []
-        files = [Path(e.path) for e in os.scandir(s_dir) if e.is_file()]
+        with os.scandir(s_dir) as it:
+            files = [Path(e.path) for e in it if e.is_file()]
         return list(natsorted(files, key=lambda p: p.name))
 
 

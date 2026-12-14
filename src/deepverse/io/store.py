@@ -15,8 +15,8 @@ from __future__ import annotations
 
 import json
 import os
-from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from collections import OrderedDict, deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
 from threading import Lock
@@ -101,27 +101,33 @@ def _pack_link_arrays(items: list[LinkData]) -> dict[str, np.ndarray]:
     total_p = int(offsets[-1])
     if total_p == 0:
         toa = np.empty(0, dtype=np.float64)
-        power = np.empty(0, dtype=np.float32)
-        phase = np.empty(0, dtype=np.float32)
-        dod_theta = np.empty(0, dtype=np.float32)
-        dod_phi = np.empty(0, dtype=np.float32)
-        doa_theta = np.empty(0, dtype=np.float32)
-        doa_phi = np.empty(0, dtype=np.float32)
-        doppler_vel = np.empty(0, dtype=np.float32)
-        doppler_acc = np.empty(0, dtype=np.float32)
+        features = np.empty((0, 8), dtype=np.float32)
         los = np.empty(0, dtype=np.int8)
     else:
         toa = np.concatenate([it.paths.toa for it in items]).astype(np.float64, copy=False)
-        power = np.concatenate([it.paths.power for it in items]).astype(np.float32, copy=False)
-        phase = np.concatenate([it.paths.phase for it in items]).astype(np.float32, copy=False)
-        dod_theta = np.concatenate([it.paths.dod_theta for it in items]).astype(np.float32, copy=False)
-        dod_phi = np.concatenate([it.paths.dod_phi for it in items]).astype(np.float32, copy=False)
-        doa_theta = np.concatenate([it.paths.doa_theta for it in items]).astype(np.float32, copy=False)
-        doa_phi = np.concatenate([it.paths.doa_phi for it in items]).astype(np.float32, copy=False)
-        doppler_vel = np.concatenate([it.paths.doppler_vel for it in items]).astype(
+        features = np.empty((total_p, 8), dtype=np.float32)
+        features[:, 0] = np.concatenate([it.paths.power for it in items]).astype(
             np.float32, copy=False
         )
-        doppler_acc = np.concatenate([it.paths.doppler_acc for it in items]).astype(
+        features[:, 1] = np.concatenate([it.paths.phase for it in items]).astype(
+            np.float32, copy=False
+        )
+        features[:, 2] = np.concatenate([it.paths.dod_theta for it in items]).astype(
+            np.float32, copy=False
+        )
+        features[:, 3] = np.concatenate([it.paths.dod_phi for it in items]).astype(
+            np.float32, copy=False
+        )
+        features[:, 4] = np.concatenate([it.paths.doa_theta for it in items]).astype(
+            np.float32, copy=False
+        )
+        features[:, 5] = np.concatenate([it.paths.doa_phi for it in items]).astype(
+            np.float32, copy=False
+        )
+        features[:, 6] = np.concatenate([it.paths.doppler_vel for it in items]).astype(
+            np.float32, copy=False
+        )
+        features[:, 7] = np.concatenate([it.paths.doppler_acc for it in items]).astype(
             np.float32, copy=False
         )
         los = np.concatenate(
@@ -141,14 +147,7 @@ def _pack_link_arrays(items: list[LinkData]) -> dict[str, np.ndarray]:
     return {
         "offsets": offsets,
         "toa": toa,
-        "power": power,
-        "phase": phase,
-        "dod_theta": dod_theta,
-        "dod_phi": dod_phi,
-        "doa_theta": doa_theta,
-        "doa_phi": doa_phi,
-        "doppler_vel": doppler_vel,
-        "doppler_acc": doppler_acc,
+        "features": features,
         "los": los,
         "tx_locs": tx_locs,
         "rx_locs": rx_locs,
@@ -160,7 +159,7 @@ def _pack_link_arrays(items: list[LinkData]) -> dict[str, np.ndarray]:
 def _write_shard_h5(
     shard_path: Path,
     link_payloads: dict[str, dict[str, np.ndarray]],
-    compression: str | None = "gzip",
+    compression: str | None = "lzf",
 ) -> None:
     import h5py
 
@@ -169,9 +168,17 @@ def _write_shard_h5(
         for lkey, arrays in link_payloads.items():
             grp = h5f.create_group(lkey)
             for name, arr in arrays.items():
-                # Skip compression on tiny/empty arrays to avoid HDF5 overhead
+                # Skip compression/chunking on tiny/empty arrays
                 use_comp = compression if arr.size >= 64 else None
-                grp.create_dataset(name, data=arr, compression=use_comp)
+                chunks: tuple[int, ...] | None = None
+                if use_comp is not None and arr.shape[0] > 0:
+                    if name == "features" and arr.ndim == 2:
+                        chunks = (min(arr.shape[0], 16384), arr.shape[1])
+                    elif name in ("tx_locs", "rx_locs") and arr.ndim == 2:
+                        chunks = (1, arr.shape[1])
+                    elif arr.ndim == 1:
+                        chunks = (min(arr.shape[0], 65536),)
+                grp.create_dataset(name, data=arr, compression=use_comp, chunks=chunks)
     os.replace(tmp_path, shard_path)
 
 
@@ -204,7 +211,7 @@ def pack_scenario(
     scenes: list[int] | None = None,
     links: list[tuple[LinkType, int, int]] | None = None,
     max_num_paths: int | None = None,
-    compression: str | None = "gzip",
+    compression: str | None = "lzf",
     num_workers: int = 4,
     resume: bool = True,
     overwrite: bool = False,
@@ -278,14 +285,26 @@ def pack_scenario(
     out_path.mkdir(parents=True, exist_ok=True)
     manifest_path = out_path / "manifest.json"
 
+    requested_link_keys = [_link_key(lt, tx, rx) for lt, tx, rx in target_links]
     completed_shards: dict[str, dict[str, Any]] = {}
     if resume and not overwrite and manifest_path.is_file():
         existing = json.loads(manifest_path.read_text(encoding="utf-8"))
+        existing_link_keys = [item["key"] for item in existing.get("links", [])]
         if existing.get("format") != resolved_fmt or existing.get("shard_size") != shard_size:
             raise ValueError(
                 f"Existing pack in {out_path} has format={existing.get('format')!r}, "
                 f"shard_size={existing.get('shard_size')} (requested {resolved_fmt!r}, {shard_size}). "
                 "Pass overwrite=True to rebuild."
+            )
+        if existing_link_keys != requested_link_keys:
+            raise ValueError(
+                f"Existing pack in {out_path} has different links ({existing_link_keys}) "
+                f"than requested ({requested_link_keys}). Pass overwrite=True to rebuild."
+            )
+        if existing.get("max_num_paths") != max_num_paths:
+            raise ValueError(
+                f"Existing pack in {out_path} has max_num_paths={existing.get('max_num_paths')!r} "
+                f"(requested {max_num_paths!r}). Pass overwrite=True to rebuild."
             )
         for sh in existing.get("shards", []):
             if (out_path / sh["filename"]).is_file():
@@ -302,6 +321,7 @@ def pack_scenario(
         "bs_ids_1based": catalog.bs_ids_1based,
         "num_ue": catalog.num_ue_estimate,
         "shard_size": shard_size,
+        "max_num_paths": max_num_paths,
         "links": [
             {"link_type": lt, "tx_idx": tx, "rx_idx": rx, "key": _link_key(lt, tx, rx)}
             for lt, tx, rx in target_links
@@ -317,19 +337,59 @@ def pack_scenario(
             shard_entries.append(completed_shards[fname])
             continue
 
-        link_payloads: dict[str, dict[str, np.ndarray]] = {}
-        for lt, tx, rx in target_links:
-            items = list(
-                reader.iter_prefetch(
-                    shard_scenes,
-                    link_type=lt,
-                    tx_idx=tx,
-                    rx_idx=rx,
-                    max_num_paths=max_num_paths,
-                    num_workers=num_workers,
-                )
-            )
-            link_payloads[_link_key(lt, tx, rx)] = _pack_link_arrays(items)
+        # Inverted scene-first loop: reads each scene's .mat files ONCE across all links!
+        per_link_items: dict[tuple[LinkType, int, int], list[LinkData]] = {
+            link: [] for link in target_links
+        }
+        if num_workers <= 1 or len(shard_scenes) == 1:
+            scene_results = [
+                reader.load_scene_links(sid, target_links, max_num_paths=max_num_paths)
+                for sid in shard_scenes
+            ]
+        else:
+            workers = int(num_workers)
+            window = max(2, 2 * workers)
+            scene_results = []
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                s_it = iter(shard_scenes)
+                pending: deque[Future[dict[tuple[LinkType, int, int], LinkData]]] = deque()
+                for _ in range(window):
+                    try:
+                        sid = next(s_it)
+                    except StopIteration:
+                        break
+                    pending.append(
+                        pool.submit(
+                            reader.load_scene_links,
+                            sid,
+                            target_links,
+                            max_num_paths=max_num_paths,
+                        )
+                    )
+                while pending:
+                    fut = pending.popleft()
+                    try:
+                        nxt = next(s_it)
+                        pending.append(
+                            pool.submit(
+                                reader.load_scene_links,
+                                nxt,
+                                target_links,
+                                max_num_paths=max_num_paths,
+                            )
+                        )
+                    except StopIteration:
+                        pass
+                    scene_results.append(fut.result())
+
+        for scene_map in scene_results:
+            for link in target_links:
+                per_link_items[link].append(scene_map[link])
+
+        link_payloads: dict[str, dict[str, np.ndarray]] = {
+            _link_key(lt, tx, rx): _pack_link_arrays(per_link_items[(lt, tx, rx)])
+            for lt, tx, rx in target_links
+        }
 
         if resolved_fmt == "h5":
             _write_shard_h5(shard_file, link_payloads, compression=compression)
@@ -357,7 +417,7 @@ class ShardedPathStore:
         self,
         store_dir: str | Path,
         *,
-        shard_cache_size: int = 2,
+        shard_cache_size: int = 32,
         link_cache_maxsize: int = 0,
     ) -> None:
         self.store_dir = Path(store_dir).resolve()
@@ -395,6 +455,10 @@ class ShardedPathStore:
 
         self._shard_cache_size = max(1, int(shard_cache_size))
         self._shard_cache: OrderedDict[str, Any] = OrderedDict()
+        # Lightweight per-(shard, link) metadata cache (offsets, tx_locs, rx_locs, distances, pl)
+        self._meta_cache: dict[
+            tuple[str, str], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+        ] = {}
         self._link_cache_maxsize = max(0, int(link_cache_maxsize))
         self._link_cache: OrderedDict[tuple[LinkType, int, int, int, int | None], LinkData] = OrderedDict()
         self._lock = Lock()
@@ -409,6 +473,7 @@ class ShardedPathStore:
                     except Exception:
                         pass
             self._shard_cache.clear()
+            self._meta_cache.clear()
             self._link_cache.clear()
 
     def __enter__(self) -> ShardedPathStore:
@@ -417,32 +482,37 @@ class ShardedPathStore:
     def __exit__(self, *_: Any) -> None:
         self.close()
 
+    def _get_shard_locked(self, filename: str) -> Any:
+        cached = self._shard_cache.get(filename)
+        if cached is not None:
+            self._shard_cache.move_to_end(filename)
+            return cached
+
+        path = self.store_dir / filename
+        if self.format == "h5":
+            import h5py
+
+            handle: Any = h5py.File(path, "r")
+        else:
+            with np.load(path) as data:
+                handle = {k: data[k] for k in data.files}
+
+        self._shard_cache[filename] = handle
+        self._shard_cache.move_to_end(filename)
+        while len(self._shard_cache) > self._shard_cache_size:
+            evicted_name, evicted = self._shard_cache.popitem(last=False)
+            for mk in [k for k in self._meta_cache if k[0] == evicted_name]:
+                self._meta_cache.pop(mk, None)
+            if hasattr(evicted, "close"):
+                try:
+                    evicted.close()
+                except Exception:
+                    pass
+        return handle
+
     def _get_shard(self, filename: str) -> Any:
         with self._lock:
-            cached = self._shard_cache.get(filename)
-            if cached is not None:
-                self._shard_cache.move_to_end(filename)
-                return cached
-
-            path = self.store_dir / filename
-            if self.format == "h5":
-                import h5py
-
-                handle: Any = h5py.File(path, "r")
-            else:
-                with np.load(path) as data:
-                    handle = {k: data[k] for k in data.files}
-
-            self._shard_cache[filename] = handle
-            self._shard_cache.move_to_end(filename)
-            while len(self._shard_cache) > self._shard_cache_size:
-                _, evicted = self._shard_cache.popitem(last=False)
-                if hasattr(evicted, "close"):
-                    try:
-                        evicted.close()
-                    except Exception:
-                        pass
-            return handle
+            return self._get_shard_locked(filename)
 
     def _read_slice(
         self,
@@ -451,30 +521,56 @@ class ShardedPathStore:
         local_idx: int,
         max_num_paths: int | None,
     ) -> tuple[Paths, np.ndarray, np.ndarray, float, float]:
-        shard = self._get_shard(filename)
         if self.format == "h5":
+            # Hold lock across handle lookup AND read (eliminates TOCTOU eviction race)
             with self._lock:
+                shard = self._get_shard_locked(filename)
                 grp = shard[lkey]
-                p0 = int(grp["offsets"][local_idx])
-                p1 = int(grp["offsets"][local_idx + 1])
+                mkey = (filename, lkey)
+                meta = self._meta_cache.get(mkey)
+                if meta is None:
+                    meta = (
+                        np.asarray(grp["offsets"][:], dtype=np.int64),
+                        np.asarray(grp["tx_locs"][:], dtype=np.float64),
+                        np.asarray(grp["rx_locs"][:], dtype=np.float64),
+                        np.asarray(grp["distances"][:], dtype=np.float32),
+                        np.asarray(grp["pathloss_db"][:], dtype=np.float32),
+                    )
+                    self._meta_cache[mkey] = meta
+                offsets, tx_locs_arr, rx_locs_arr, dists_arr, pls_arr = meta
+
+                p0 = int(offsets[local_idx])
+                p1 = int(offsets[local_idx + 1])
                 if max_num_paths is not None:
                     p1 = min(p1, p0 + int(max_num_paths))
                 sl = slice(p0, p1)
                 toa = np.asarray(grp["toa"][sl], dtype=np.float64)
-                power = np.asarray(grp["power"][sl], dtype=np.float64)
-                phase = np.asarray(grp["phase"][sl], dtype=np.float64)
-                dod_theta = np.asarray(grp["dod_theta"][sl], dtype=np.float64)
-                dod_phi = np.asarray(grp["dod_phi"][sl], dtype=np.float64)
-                doa_theta = np.asarray(grp["doa_theta"][sl], dtype=np.float64)
-                doa_phi = np.asarray(grp["doa_phi"][sl], dtype=np.float64)
-                dop_vel = np.asarray(grp["doppler_vel"][sl], dtype=np.float64)
-                dop_acc = np.asarray(grp["doppler_acc"][sl], dtype=np.float64)
+                if "features" in grp:
+                    feat = np.asarray(grp["features"][sl], dtype=np.float64)
+                    power = np.ascontiguousarray(feat[:, 0])
+                    phase = np.ascontiguousarray(feat[:, 1])
+                    dod_theta = np.ascontiguousarray(feat[:, 2])
+                    dod_phi = np.ascontiguousarray(feat[:, 3])
+                    doa_theta = np.ascontiguousarray(feat[:, 4])
+                    doa_phi = np.ascontiguousarray(feat[:, 5])
+                    dop_vel = np.ascontiguousarray(feat[:, 6])
+                    dop_acc = np.ascontiguousarray(feat[:, 7])
+                else:
+                    power = np.asarray(grp["power"][sl], dtype=np.float64)
+                    phase = np.asarray(grp["phase"][sl], dtype=np.float64)
+                    dod_theta = np.asarray(grp["dod_theta"][sl], dtype=np.float64)
+                    dod_phi = np.asarray(grp["dod_phi"][sl], dtype=np.float64)
+                    doa_theta = np.asarray(grp["doa_theta"][sl], dtype=np.float64)
+                    doa_phi = np.asarray(grp["doa_phi"][sl], dtype=np.float64)
+                    dop_vel = np.asarray(grp["doppler_vel"][sl], dtype=np.float64)
+                    dop_acc = np.asarray(grp["doppler_acc"][sl], dtype=np.float64)
                 los = np.asarray(grp["los"][sl], dtype=np.int8)
-                tx_loc = np.asarray(grp["tx_locs"][local_idx], dtype=np.float64)
-                rx_loc = np.asarray(grp["rx_locs"][local_idx], dtype=np.float64)
-                dist = float(grp["distances"][local_idx])
-                pl = float(grp["pathloss_db"][local_idx])
+                tx_loc = tx_locs_arr[local_idx].copy()
+                rx_loc = rx_locs_arr[local_idx].copy()
+                dist = float(dists_arr[local_idx])
+                pl = float(pls_arr[local_idx])
         else:
+            shard = self._get_shard(filename)
             prefix = f"{lkey}__"
             offsets = shard[f"{prefix}offsets"]
             p0 = int(offsets[local_idx])
@@ -483,14 +579,25 @@ class ShardedPathStore:
                 p1 = min(p1, p0 + int(max_num_paths))
             sl = slice(p0, p1)
             toa = shard[f"{prefix}toa"][sl].astype(np.float64, copy=True)
-            power = shard[f"{prefix}power"][sl].astype(np.float64, copy=True)
-            phase = shard[f"{prefix}phase"][sl].astype(np.float64, copy=True)
-            dod_theta = shard[f"{prefix}dod_theta"][sl].astype(np.float64, copy=True)
-            dod_phi = shard[f"{prefix}dod_phi"][sl].astype(np.float64, copy=True)
-            doa_theta = shard[f"{prefix}doa_theta"][sl].astype(np.float64, copy=True)
-            doa_phi = shard[f"{prefix}doa_phi"][sl].astype(np.float64, copy=True)
-            dop_vel = shard[f"{prefix}doppler_vel"][sl].astype(np.float64, copy=True)
-            dop_acc = shard[f"{prefix}doppler_acc"][sl].astype(np.float64, copy=True)
+            if f"{prefix}features" in shard:
+                feat = shard[f"{prefix}features"][sl].astype(np.float64, copy=False)
+                power = np.ascontiguousarray(feat[:, 0])
+                phase = np.ascontiguousarray(feat[:, 1])
+                dod_theta = np.ascontiguousarray(feat[:, 2])
+                dod_phi = np.ascontiguousarray(feat[:, 3])
+                doa_theta = np.ascontiguousarray(feat[:, 4])
+                doa_phi = np.ascontiguousarray(feat[:, 5])
+                dop_vel = np.ascontiguousarray(feat[:, 6])
+                dop_acc = np.ascontiguousarray(feat[:, 7])
+            else:
+                power = shard[f"{prefix}power"][sl].astype(np.float64, copy=True)
+                phase = shard[f"{prefix}phase"][sl].astype(np.float64, copy=True)
+                dod_theta = shard[f"{prefix}dod_theta"][sl].astype(np.float64, copy=True)
+                dod_phi = shard[f"{prefix}dod_phi"][sl].astype(np.float64, copy=True)
+                doa_theta = shard[f"{prefix}doa_theta"][sl].astype(np.float64, copy=True)
+                doa_phi = shard[f"{prefix}doa_phi"][sl].astype(np.float64, copy=True)
+                dop_vel = shard[f"{prefix}doppler_vel"][sl].astype(np.float64, copy=True)
+                dop_acc = shard[f"{prefix}doppler_acc"][sl].astype(np.float64, copy=True)
             los = shard[f"{prefix}los"][sl].astype(np.int8, copy=True)
             tx_loc = shard[f"{prefix}tx_locs"][local_idx].astype(np.float64, copy=True)
             rx_loc = shard[f"{prefix}rx_locs"][local_idx].astype(np.float64, copy=True)

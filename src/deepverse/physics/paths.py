@@ -169,19 +169,19 @@ class Paths:
         return SPEED_OF_LIGHT / self.carrier_freq
 
     def with_carrier_freq(self, carrier_freq: float) -> Paths:
-        """Return a copy of these paths evaluated at a new carrier frequency ``f_0`` (Hz)."""
+        """Return a lightweight view of these paths evaluated at a new carrier frequency ``f_0`` (Hz)."""
         return Paths(
-            power=self.power.copy(),
-            phase=self.phase.copy(),
-            toa=self.toa.copy(),
-            dod_theta=self.dod_theta.copy(),
-            dod_phi=self.dod_phi.copy(),
-            doa_theta=self.doa_theta.copy(),
-            doa_phi=self.doa_phi.copy(),
+            power=self.power,
+            phase=self.phase,
+            toa=self.toa,
+            dod_theta=self.dod_theta,
+            dod_phi=self.dod_phi,
+            doa_theta=self.doa_theta,
+            doa_phi=self.doa_phi,
             carrier_freq=carrier_freq,
-            doppler_vel=self.doppler_vel.copy(),
-            doppler_acc=self.doppler_acc.copy(),
-            los=None if self.los is None else self.los.copy(),
+            doppler_vel=self.doppler_vel,
+            doppler_acc=self.doppler_acc,
+            los=self.los,
             antenna_applied=self.antenna_applied,
         )
 

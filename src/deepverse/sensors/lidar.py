@@ -68,11 +68,22 @@ def _read_ply_numpy(path: Path) -> np.ndarray:
 
         if fmt in ("binary_little_endian", "binary_big_endian"):
             endian = "<" if fmt == "binary_little_endian" else ">"
+            cols = [name for name, _ in vertex_props]
+            # Fast contiguous <f4 path when all vertex properties are float32
+            if all(_PLY_TYPE_MAP.get(pt) == "f4" for _, pt in vertex_props):
+                n_cols = len(vertex_props)
+                raw = np.fromfile(fh, dtype=endian + "f4", count=vertex_count * n_cols)
+                mat = raw.reshape(vertex_count, n_cols)
+                if all(c in cols for c in ("x", "y", "z")):
+                    extra = [c for c in ("intensity", "i") if c in cols][:1]
+                    idx = [cols.index(c) for c in (["x", "y", "z"] + extra)]
+                    return np.ascontiguousarray(mat[:, idx], dtype=np.float32)
+                return np.ascontiguousarray(mat[:, :3], dtype=np.float32)
+
             dt = np.dtype(
                 [(name, endian + _PLY_TYPE_MAP[ptype]) for name, ptype in vertex_props]
             )
             structured = np.fromfile(fh, dtype=dt, count=vertex_count)
-            cols = [name for name, _ in vertex_props]
             xyz_cols = ["x", "y", "z"]
             if all(c in cols for c in xyz_cols):
                 extra = [c for c in ("intensity", "i") if c in cols][:1]
@@ -134,15 +145,25 @@ def _read_pcd_numpy(path: Path) -> np.ndarray:
         if data_mode == "ascii":
             total_cols = sum(counts)
             text = fh.read().decode("ascii", errors="replace")
-            flat = np.fromstring(text, sep=" ", dtype=np.float64)
+            flat = np.fromstring(text, sep=" ", dtype=np.float32)
             if total_cols > 0 and flat.size >= n_points * total_cols:
                 mat = flat[: n_points * total_cols].reshape(n_points, total_cols)
-                return mat[:, xyz_idx].astype(np.float32, copy=False)
+                return np.ascontiguousarray(mat[:, xyz_idx], dtype=np.float32)
             # Fallback to line-based parsing if non-numeric trailing columns exist
             rows = np.loadtxt(text.splitlines(), dtype=np.float32, usecols=xyz_idx, ndmin=2)
             return rows
 
         if data_mode == "binary":
+            # Fast contiguous <f4 path (zero structured-array column-stack overhead)
+            if (
+                len(fields) == len(sizes) == len(types) == len(counts)
+                and all(t == "F" and s == 4 and c == 1 for s, t, c in zip(sizes, types, counts))
+            ):
+                n_cols = len(fields)
+                raw = np.fromfile(fh, dtype="<f4", count=n_points * n_cols)
+                mat = raw.reshape(n_points, n_cols)
+                return np.ascontiguousarray(mat[:, xyz_idx], dtype=np.float32)
+
             type_char = {"F": "f", "I": "i", "U": "u"}
             dtype_spec = []
             for fname, fsize, ftype, fcount in zip(fields, sizes, types, counts):
@@ -154,14 +175,36 @@ def _read_pcd_numpy(path: Path) -> np.ndarray:
     raise ValueError(f"Unsupported PCD DATA mode {data_mode!r} in {path}.")
 
 
-def load_point_cloud(path: Path) -> np.ndarray:
-    """Load a LiDAR scan (``.pcd``, ``.ply``, ``.npy``, or ``.bin``) as float32 ``(N, C)``."""
+def load_point_cloud(path: Path, *, num_cols: int | None = None) -> np.ndarray:
+    """Load a LiDAR scan (``.pcd``, ``.ply``, ``.npy``, or ``.bin``) as float32 ``(N, C)``.
+
+    Parameters
+    ----------
+    num_cols : int | None
+        Explicit column count for raw headerless ``.bin`` files (e.g., ``3`` for XYZ or
+        ``4`` for KITTI XYZI). When ``None``, infers 4 if divisible by 4 else 3.
+    """
     suffix = path.suffix.lower()
     if suffix == ".npy":
         return np.asarray(np.load(path), dtype=np.float32)
     if suffix == ".bin":
         raw = np.fromfile(path, dtype=np.float32)
-        return raw.reshape(-1, 4) if raw.size % 4 == 0 else raw.reshape(-1, 3)
+        if num_cols is not None:
+            cols = int(num_cols)
+            if cols < 1 or raw.size % cols != 0:
+                raise ValueError(
+                    f"Binary point cloud {path} has {raw.size} float32 values, "
+                    f"not divisible by num_cols={cols}."
+                )
+            return raw.reshape(-1, cols)
+        if raw.size % 4 == 0:
+            return raw.reshape(-1, 4)
+        if raw.size % 3 == 0:
+            return raw.reshape(-1, 3)
+        raise ValueError(
+            f"Binary point cloud {path} has {raw.size} float32 values (not divisible by 4 or 3); "
+            "specify num_cols explicitly."
+        )
     if suffix == ".ply":
         try:
             return _read_ply_numpy(path)
@@ -233,6 +276,16 @@ class LiDARLoader:
             )
         return files[scene_idx]
 
-    def load(self, scene_idx: int, sensor: int | str = 0) -> np.ndarray:
+    def load(
+        self,
+        scene_idx: int,
+        sensor: int | str = 0,
+        *,
+        num_cols: int | None = None,
+    ) -> np.ndarray:
         """Lazily load point cloud ``(N_pts, 3+)`` for ``scene_idx``."""
-        return load_point_cloud(self.get_path(scene_idx, sensor=sensor))
+        idx = self._resolve_idx(sensor)
+        cols = num_cols
+        if cols is None and "num_cols" in self._entries[idx].properties:
+            cols = int(self._entries[idx].properties["num_cols"])
+        return load_point_cloud(self.get_path(scene_idx, sensor=idx), num_cols=cols)

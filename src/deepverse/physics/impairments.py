@@ -10,7 +10,7 @@ Fixes legacy 0.x Bug #6:
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 from scipy import signal as sp_signal
@@ -259,5 +259,112 @@ def apply_rf_impairments(
 
     if config.adc_bits is not None:
         out = apply_adc_quantization(out, n_bits=config.adc_bits)
+
+    return out
+
+
+def apply_rf_impairments_torch(
+    iq_t: Any,
+    config: RFImpairmentsConfig,
+    *,
+    fs_hz: float,
+    fast_time_axis: int = -1,
+    slow_time_axis: int | None = -2,
+    rng: np.random.Generator | None = None,
+) -> Any:
+    """Apply configured RF receiver impairments directly on a PyTorch tensor (CPU or CUDA).
+
+    Keeps gain scaling, LO phase noise, complex AWGN, and ADC quantization entirely on the
+    tensor's device without host round-trips. Only falls back to SciPy on CPU when
+    ``if_hpf_cutoff_hz`` is configured.
+    """
+    from .backend import require_torch
+
+    torch = require_torch()
+    out = iq_t.clone()
+    dev = out.device
+    real_dtype = torch.float32 if out.dtype == torch.complex64 else torch.float64
+
+    # Optional deterministic per-device PyTorch generator
+    torch_gen = None
+    if rng is not None:
+        seed_val = int(rng.integers(0, 2**31 - 1))
+        torch_gen = torch.Generator(device=dev)
+        torch_gen.manual_seed(seed_val)
+    elif config.seed is not None:
+        torch_gen = torch.Generator(device=dev)
+        torch_gen.manual_seed(int(config.seed))
+
+    if config.tx_power_dbm != 30.0:
+        out.mul_(float(np.sqrt(dbm_to_watts(config.tx_power_dbm))))
+
+    if config.antenna_gain_dbi != 0.0:
+        out.mul_(float(np.sqrt(db_to_linear(config.antenna_gain_dbi))))
+
+    if config.lo_phase_noise_std_rad > 0.0:
+        if slow_time_axis is None:
+            phase = torch.empty((1,), dtype=real_dtype, device=dev).normal_(
+                0.0, float(config.lo_phase_noise_std_rad), generator=torch_gen
+            )
+            factor = torch.polar(torch.ones_like(phase), phase)
+            out.mul_(factor)
+        elif out.ndim >= 2:
+            ax = slow_time_axis % out.ndim
+            n_steps = out.shape[ax]
+            phases = torch.empty((n_steps,), dtype=real_dtype, device=dev).normal_(
+                0.0, float(config.lo_phase_noise_std_rad), generator=torch_gen
+            )
+            expand_shape = [1] * out.ndim
+            expand_shape[ax] = n_steps
+            factor = torch.polar(torch.ones_like(phases), phases).view(expand_shape)
+            out.mul_(factor)
+
+    if config.enable_noise:
+        if config.sigma_iq is not None:
+            sigma = float(config.sigma_iq)
+        elif config.target_snr_db is not None:
+            sig_power = float(torch.mean(out.real * out.real + out.imag * out.imag).item())
+            if sig_power <= 0.0:
+                sigma = 0.0
+            else:
+                sigma = float(np.sqrt(sig_power / float(db_to_linear(config.target_snr_db))))
+        else:
+            bw = config.if_bandwidth_hz if config.if_bandwidth_hz is not None else fs_hz
+            sigma = compute_thermal_noise_sigma(
+                bandwidth_hz=bw,
+                noise_figure_db=config.noise_figure_db,
+                temperature_k=config.temperature_k,
+            )
+
+        if sigma > 0.0:
+            scale = sigma / float(np.sqrt(2.0))
+            nr = torch.empty(out.shape, dtype=real_dtype, device=dev).normal_(
+                0.0, scale, generator=torch_gen
+            )
+            ni = torch.empty(out.shape, dtype=real_dtype, device=dev).normal_(
+                0.0, scale, generator=torch_gen
+            )
+            out.add_(torch.complex(nr, ni))
+
+    if config.if_hpf_cutoff_hz is not None:
+        hpf_np = apply_if_highpass_filter(
+            out.detach().cpu().numpy(),
+            fs_hz=fs_hz,
+            cutoff_hz=config.if_hpf_cutoff_hz,
+            order=config.if_hpf_order,
+            axis=fast_time_axis,
+        )
+        out = torch.as_tensor(hpf_np, dtype=out.dtype, device=dev)
+
+    if config.adc_bits is not None and out.numel() > 0:
+        r_abs = torch.max(torch.abs(out.real))
+        i_abs = torch.max(torch.abs(out.imag))
+        max_amp = float(torch.maximum(r_abs, i_abs).item())
+        if max_amp > 0.0:
+            levels = float((2 ** (int(config.adc_bits) - 1)) - 1)
+            step = max_amp / levels
+            qr = torch.round(torch.clamp(out.real, -max_amp, max_amp) / step) * step
+            qi = torch.round(torch.clamp(out.imag, -max_amp, max_amp) / step) * step
+            out = torch.complex(qr, qi)
 
     return out
