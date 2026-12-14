@@ -1,4 +1,4 @@
-"""Communication channel synthesis and beamforming codebook primitives for DeepVerse v2."""
+"""Communication channel synthesis and beamforming codebook primitives for DeepVerse."""
 
 from .codebook import Codebook, DFTCodebook, MeasuredPatternCodebook
 from .ofdm import OFDMChannel, ofdm_subcarrier_frequencies

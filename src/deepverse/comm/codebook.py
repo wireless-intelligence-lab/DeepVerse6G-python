@@ -1,9 +1,9 @@
-"""Phase-invariant beamforming codebooks for DeepVerse v2.
+"""Phase-invariant beamforming codebooks for DeepVerse.
 
-Fixes DeepVerse v1 Bug #10:
+Fixes legacy 0.x Bug #10:
 - Always computes non-negative real received beam power ``p in R_{>=0}^M``
   (e.g., ``|w_m^H h|^2`` averaged across subcarriers), never raw complex inner products,
-  eliminating complex-argmax label corruption (~50% corruption in v1 user code).
+  eliminating complex-argmax label corruption (~50% corruption in 0.x user code).
 - Provides both analytic ``DFTCodebook`` and hardware-calibrated ``MeasuredPatternCodebook``
   with explicit separation between chamber calibration offset and testbed boresight rotation.
 """

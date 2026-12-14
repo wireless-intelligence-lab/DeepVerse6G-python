@@ -1,4 +1,4 @@
-"""Configuration loaders and savers for YAML, JSON, and legacy DeepVerse v1 MATLAB (.m) files."""
+"""Configuration loaders and savers for YAML, JSON, and legacy DeepVerse 0.x MATLAB (.m) files."""
 
 from __future__ import annotations
 
@@ -54,7 +54,7 @@ def _parse_matlab_value(raw_expr: str) -> Any:
         stop = end + 1 if step > 0 else end - 1
         return list(range(start, stop, step))
 
-    # Handle Python-style raw string prefixes sometimes written in DeepVerse v1 config.m
+    # Handle Python-style raw string prefixes sometimes written in legacy 0.x config.m
     if len(expr) >= 3 and expr[0] in ("r", "R") and expr[1] in ("'", '"') and expr[-1] == expr[1]:
         return expr[2:-1]
 
@@ -82,7 +82,7 @@ def _assign_nested(target: dict[str, Any], keys: list[str], value: Any) -> None:
 
 
 def parse_legacy_matlab_config(text: str) -> dict[str, Any]:
-    """Parse a legacy DeepVerse v1 ``config.m`` file into a nested dictionary."""
+    """Parse a legacy DeepVerse 0.x ``config.m`` file into a nested dictionary."""
     params: dict[str, Any] = {}
     for line_no, raw_line in enumerate(text.splitlines(), start=1):
         line = _strip_matlab_comment(raw_line).strip()
@@ -130,13 +130,13 @@ def _normalize_antenna_dict(ant: Any) -> Any:
 
 
 def normalize_legacy_dict(raw: dict[str, Any]) -> dict[str, Any]:
-    """Normalize a legacy DeepVerse v1 config dictionary into the DeepVerse v2 schema layout.
+    """Normalize a legacy DeepVerse 0.x config dictionary into the DeepVerse 1.0 schema layout.
 
-    Safe to call on dictionaries that already follow the v2 schema.
+    Safe to call on dictionaries that already follow the 1.0 schema.
     """
     data = copy.deepcopy(raw)
 
-    # Top-level sensor flags (v1 flat keys -> v2 sensors block)
+    # Top-level sensor flags (0.x flat keys -> 1.0 sensors block)
     sensors = dict(data.pop("sensors", {}) or {})
     if "camera" in data:
         sensors.setdefault("camera", bool(data.pop("camera")))
@@ -172,7 +172,7 @@ def normalize_legacy_dict(raw: dict[str, Any]) -> dict[str, Any]:
         if isinstance(comm.get("ofdm"), dict):
             ofdm = comm["ofdm"]
             if "bandwidth" in ofdm and "bandwidth_hz" not in ofdm:
-                # Legacy DeepVerse v1 stores OFDM.bandwidth in GHz (consts.PARAMSET_OFDM_BW_MULT = 1e9)
+                # Legacy DeepVerse 0.x stores OFDM.bandwidth in GHz (consts.PARAMSET_OFDM_BW_MULT = 1e9)
                 ofdm["bandwidth_hz"] = float(ofdm.pop("bandwidth")) * 1e9
             if "RX_filter" in ofdm and "rx_filter" not in ofdm:
                 ofdm["rx_filter"] = bool(ofdm.pop("RX_filter"))
@@ -203,7 +203,7 @@ def normalize_legacy_dict(raw: dict[str, Any]) -> dict[str, Any]:
 
 
 def load_config(source: str | Path | dict[str, Any] | DeepVerseConfig) -> DeepVerseConfig:
-    """Load and validate a DeepVerse v2 configuration from YAML, JSON, legacy ``.m``, or dict."""
+    """Load and validate a DeepVerse configuration from YAML, JSON, legacy ``.m``, or dict."""
     if isinstance(source, DeepVerseConfig):
         return source.model_copy(deep=True)
 

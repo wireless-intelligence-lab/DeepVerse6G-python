@@ -1,4 +1,4 @@
-"""Core physical models for DeepVerse v2."""
+"""Core physical models for DeepVerse."""
 
 from .antenna import Antenna, create_antennas
 from .constants import (

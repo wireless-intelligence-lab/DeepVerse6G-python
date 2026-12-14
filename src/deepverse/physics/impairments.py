@@ -1,6 +1,6 @@
-"""Physical RF receiver noise and analog hardware impairments for DeepVerse v2.
+"""Physical RF receiver noise and analog hardware impairments for DeepVerse.
 
-Fixes DeepVerse v1 Bug #6:
+Fixes legacy 0.x Bug #6:
 - Injects thermal AWGN ``n ~ CN(0, sigma_n^2)`` directly in the raw complex IQ domain
   across physical Rx antennas *before* Range/Doppler/Angle FFTs, automatically reproducing
   the physical angular noise correlation observed on real FMCW radar arrays (e.g., TI AWR2243).

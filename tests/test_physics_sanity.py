@@ -1,4 +1,4 @@
-"""Analytic physics verification tests for DeepVerse v2 (Phase 1 Verification Gate).
+"""Analytic physics verification tests for DeepVerse 1.0 (Phase 1 Verification Gate).
 
 Covers Blueprint Section 5 mandatory tests:
 - Test #1: Wavelength & Doppler Sign Test (single moving target at 77 GHz, T_period = 50 us)
@@ -343,7 +343,7 @@ def test_chunked_synthesis_equivalence_and_memory_bound() -> None:
 def test_config_schema_and_legacy_matlab_loader() -> None:
     """Verify Bug #7 fixes (distinct antennas, rotation=None) and legacy config.m parsing."""
     legacy_m = """
-    %% Sample DeepVerse v1 config.m
+    %% Sample legacy 0.x config.m
     dv.basestations = [1, 2]; % active BSs
     dv.dataset_folder = r'D:\\DeepVerse\\scenarios';
     dv.scenario = 'DT31';
@@ -366,7 +366,7 @@ def test_config_schema_and_legacy_matlab_loader() -> None:
     dv.radar.FMCW.T_period = 50e-6;
     """
     raw = parse_legacy_matlab_config(legacy_m)
-    assert raw["scenes"] == [1, 3, 5, 7]  # Fixes v1 swapped step/end MATLAB range bug
+    assert raw["scenes"] == [1, 3, 5, 7]  # Fixes 0.x swapped step/end MATLAB range bug
     assert raw["camera_id"] == [1, 2, 3]
 
     cfg = load_config(raw)

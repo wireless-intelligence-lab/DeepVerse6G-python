@@ -1,6 +1,6 @@
-"""Vectorized, memory-bounded FMCW radar waveform and MIMO channel generator for DeepVerse v2.
+"""Vectorized, memory-bounded FMCW radar waveform and MIMO channel generator for DeepVerse.
 
-Fixes DeepVerse v1 Bugs #2, #3, #4, #6, and the RAM blowup in Bug #9:
+Fixes legacy 0.x Bugs #2, #3, #4, #6, and the RAM blowup in Bug #9:
 - Bug #2: Slow-time chirp starts use ``T_period`` (active chirp + idle/flyback pause),
   not ``T_chirp``. Setting ``t_period=None`` cleanly defaults to non-stop ``T_period = T_chirp``.
 - Bug #3: Delay cutoff ``tau < T_chirp`` (and optional power pruning / top-K) is applied

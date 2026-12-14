@@ -1,6 +1,6 @@
-"""Vectorized OFDM MIMO communication channel synthesizer for DeepVerse v2.
+"""Vectorized OFDM MIMO communication channel synthesizer for DeepVerse.
 
-Improvements over DeepVerse v1 ``wireless/Channel.py``:
+Improvements over legacy 0.x ``wireless/Channel.py``:
 - Uses fixed ``Paths.wavelength = c / f_0`` for Doppler phase shifts (Bug #1 fixed).
 - Non-mutating ``paths.apply_antennas()`` supports element radiation patterns and
   hardware elevation sub-array combining (e.g., 16x4 UPA -> 16 azimuth ports).
@@ -39,7 +39,7 @@ def ofdm_subcarrier_frequencies(
         Total FFT size / number of subcarriers ``K``.
     centered : bool
         If True, shifts indices by ``-floor(K / 2)`` to center around DC;
-        False matches DeepVerse v1 indexing ``k * (B / K)``.
+        False matches legacy 0.x indexing ``k * (B / K)``.
     """
     if bandwidth_hz <= 0:
         raise ValueError(f"bandwidth_hz must be > 0, got {bandwidth_hz}.")

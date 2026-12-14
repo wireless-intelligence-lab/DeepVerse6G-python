@@ -1,4 +1,4 @@
-"""Canonical coordinate system and 3D Euler rotations for DeepVerse v2.
+"""Canonical coordinate system and 3D Euler rotations for DeepVerse.
 
 Canonical Coordinate Convention (3GPP TR 38.901 / Wireless InSite compatible)
 -----------------------------------------------------------------------------
@@ -11,7 +11,7 @@ Canonical Coordinate Convention (3GPP TR 38.901 / Wireless InSite compatible)
   - Unit direction vector:
     ``u(theta, phi) = [sin(theta) * cos(phi), sin(theta) * sin(phi), cos(theta)]``.
 - Array orientation ``rotation = (gamma, beta, alpha)`` in degrees follows 3GPP TR 38.901
-  Section 7.1.3 (and DeepVerse v1 ``Antenna.py``):
+  Section 7.1.3 (and legacy 0.x ``Antenna.py``):
   - ``alpha``: bearing / yaw about ``+z``
   - ``beta``: downtilt / pitch about ``+y``
   - ``gamma``: slant / roll about ``+x``

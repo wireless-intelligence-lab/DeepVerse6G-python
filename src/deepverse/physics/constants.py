@@ -1,4 +1,4 @@
-"""Exact SI physical constants and RF unit conversion helpers for DeepVerse v2."""
+"""Exact SI physical constants and RF unit conversion helpers for DeepVerse."""
 
 from __future__ import annotations
 

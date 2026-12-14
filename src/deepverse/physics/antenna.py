@@ -1,6 +1,6 @@
 """Antenna array geometry, radiation patterns, steering vectors, and sub-array combining.
 
-Fixes DeepVerse v1 Bug #5 and Bug #7:
+Fixes legacy 0.x Bug #5 and Bug #7:
 - Explicit 3D element coordinates ``positions_lambda`` (supports ULA, UPA, non-uniform
   MIMO virtual arrays, and arbitrary physical Rx ordering on radar PCBs).
 - Configurable steering phase sign ``phase_sign: Literal[1, -1]`` to match hardware
@@ -30,7 +30,7 @@ def _regular_grid_positions_lambda(
 ) -> np.ndarray:
     """Build regular planar array element positions ``(N_y * N_z, 3)`` in wavelengths.
 
-    Matches DeepVerse v1 element indexing: panel lies in the ``y-z`` plane (``x = 0``),
+    Matches legacy 0.x element indexing: panel lies in the ``y-z`` plane (``x = 0``),
     with vertical index ``z`` varying slowest and horizontal index ``y`` varying fastest:
     ``positions[iz * N_y + iy] = [0, iy * dy, iz * dz]``.
     """

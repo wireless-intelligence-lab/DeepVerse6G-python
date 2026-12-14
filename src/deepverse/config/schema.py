@@ -1,4 +1,4 @@
-"""Pydantic v2 configuration schemas for DeepVerse v2.
+"""Pydantic v2 configuration schemas for DeepVerse 1.0.
 
 All physical quantities use explicit SI units unless suffixed otherwise
 (e.g., ``_db``, ``_dbm``, ``_dbi``, ``_deg``, ``_lambda``).
@@ -387,7 +387,7 @@ class SensorConfig(BaseModel):
 
 
 class DeepVerseConfig(BaseModel):
-    """Top-level configuration schema for a DeepVerse v2 dataset / simulation run."""
+    """Top-level configuration schema for a DeepVerse dataset / simulation run."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -427,7 +427,7 @@ def resolve_antenna_configs(
 ) -> list[AntennaConfig]:
     """Return ``count`` distinct AntennaConfig instances (never aliased).
 
-    Replaces DeepVerse v1's ``create_antennas`` helper, fixing:
+    Replaces legacy alpha (0.x) ``create_antennas`` helper, fixing:
     - ``UnboundLocalError`` when ``rotation is None``
     - ``[Antenna(...)] * n`` shared-reference aliasing
     - dead ``ant = antennas * n_ant`` assignment for 1-element lists

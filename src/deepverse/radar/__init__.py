@@ -1,4 +1,4 @@
-"""FMCW radar waveform, channel synthesis, DSP, and hardware presets for DeepVerse v2."""
+"""FMCW radar waveform, channel synthesis, DSP, and hardware presets for DeepVerse."""
 
 from .fmcw import FMCWWaveform, RadarChannel
 

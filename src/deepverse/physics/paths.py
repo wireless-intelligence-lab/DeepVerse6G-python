@@ -1,6 +1,6 @@
-"""Vectorized, non-mutating multipath representation for DeepVerse v2.
+"""Vectorized, non-mutating multipath representation for DeepVerse.
 
-Key improvements over DeepVerse v1 ``wireless/Paths.py``:
+Key improvements over legacy 0.x ``wireless/Paths.py``:
 1. Fixes Bug #1: ``wavelength = SPEED_OF_LIGHT / carrier_freq`` (was inverted).
 2. Fixes Bug #3 structurally: all filtering (FoV, delay cutoff ``tau < T_chirp``,
    power pruning, top-K) returns a new consistently masked ``Paths`` object so
@@ -109,15 +109,15 @@ class Paths:
         object.__setattr__(self, "carrier_freq", float(self.carrier_freq))
 
     @classmethod
-    def from_v1_dict(
+    def from_raytracing_dict(
         cls,
         path_dict: Mapping[str, Any],
         carrier_freq: float,
         max_num_paths: int | None = None,
     ) -> Paths:
-        """Construct ``Paths`` from a DeepVerse v1 ``RayTracingLoader`` path dictionary.
+        """Construct ``Paths`` from a DeepVerse ray-tracing path dictionary.
 
-        In DeepVerse v1 dicts, ``phase``, ``DoD_*``, and ``DoA_*`` are stored in **degrees**
+        In DeepVerse 0.x ray-tracing dicts, ``phase``, ``DoD_*``, and ``DoA_*`` are stored in **degrees**
         and ``power`` is already converted to linear Watts.
         """
         power = np.asarray(path_dict["power"], dtype=np.float64).reshape(-1)

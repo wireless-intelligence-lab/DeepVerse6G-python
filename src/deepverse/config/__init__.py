@@ -1,4 +1,4 @@
-"""Typed configuration schemas and multi-format loaders for DeepVerse v2."""
+"""Typed configuration schemas and multi-format loaders for DeepVerse."""
 
 from .loaders import (
     load_config,
