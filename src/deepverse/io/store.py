@@ -13,33 +13,34 @@ Design goals:
 
 from __future__ import annotations
 
-import json
-import os
-import threading
 from collections import OrderedDict, deque
+from collections.abc import Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict
+import json
+import os
 from pathlib import Path
 from threading import Lock
-from typing import Any, Iterable, Iterator, Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 import numpy as np
 
+from ..physics.constants import DEFAULT_SHARD_SIZE
 from ..physics.paths import Paths
+from ._shard_utils import (
+    ShardFormat,
+    ShardHandleCache,
+    atomic_write_json,
+    has_h5py,
+    optional_tqdm,
+    remove_stale_shards,
+    resolve_shard_format,
+    unique_tmp_path,
+)
 from .catalog import ScenarioCatalog, ScenarioParams
 from .mat_loader import LinkData, LinkType, MatPathReader
 
 SHARD_STORE_SCHEMA_VERSION = 1
-ShardFormat = Literal["auto", "h5", "npz"]
-
-
-def _has_h5py() -> bool:
-    try:
-        import h5py  # noqa: F401
-
-        return True
-    except ImportError:
-        return False
 
 
 def _link_key(link_type: LinkType, tx_idx: int, rx_idx: int) -> str:
@@ -89,6 +90,7 @@ class PathStore(Protocol):
         rx_idx: int = 0,
         max_num_paths: int | None = None,
         num_workers: int = 4,
+        max_prefetch: int | None = None,
     ) -> Iterator[LinkData]: ...
 
 
@@ -157,10 +159,6 @@ def _pack_link_arrays(items: list[LinkData]) -> dict[str, np.ndarray]:
     }
 
 
-def _unique_tmp_path(target: Path) -> Path:
-    return target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-
-
 def _write_shard_h5(
     shard_path: Path,
     link_payloads: dict[str, dict[str, np.ndarray]],
@@ -168,50 +166,109 @@ def _write_shard_h5(
 ) -> None:
     import h5py
 
-    tmp_path = _unique_tmp_path(shard_path)
-    with h5py.File(tmp_path, "w") as h5f:
-        for lkey, arrays in link_payloads.items():
-            grp = h5f.create_group(lkey)
-            for name, arr in arrays.items():
-                # Skip compression/chunking on tiny/empty arrays
-                use_comp = compression if arr.size >= 64 else None
-                chunks: tuple[int, ...] | None = None
-                if use_comp is not None and arr.shape[0] > 0:
-                    if name == "features" and arr.ndim == 2:
-                        chunks = (min(arr.shape[0], 16384), arr.shape[1])
-                    elif name in ("tx_locs", "rx_locs") and arr.ndim == 2:
-                        chunks = (1, arr.shape[1])
-                    elif arr.ndim == 1:
-                        chunks = (min(arr.shape[0], 65536),)
-                grp.create_dataset(name, data=arr, compression=use_comp, chunks=chunks)
-    os.replace(tmp_path, shard_path)
+    tmp_path = unique_tmp_path(shard_path)
+    try:
+        with h5py.File(tmp_path, "w") as h5f:
+            for lkey, arrays in link_payloads.items():
+                grp = h5f.create_group(lkey)
+                for name, arr in arrays.items():
+                    # Skip compression/chunking on tiny/empty arrays
+                    use_comp = compression if arr.size >= 64 else None
+                    chunks: tuple[int, ...] | None = None
+                    if use_comp is not None and arr.shape[0] > 0:
+                        if name == "features" and arr.ndim == 2:
+                            chunks = (min(arr.shape[0], 16384), arr.shape[1])
+                        elif name in ("tx_locs", "rx_locs") and arr.ndim == 2:
+                            chunks = (1, arr.shape[1])
+                        elif arr.ndim == 1:
+                            chunks = (min(arr.shape[0], 65536),)
+                    grp.create_dataset(name, data=arr, compression=use_comp, chunks=chunks)
+        os.replace(tmp_path, shard_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _write_shard_npz(
     shard_path: Path,
     link_payloads: dict[str, dict[str, np.ndarray]],
 ) -> None:
-    tmp_path = _unique_tmp_path(shard_path)
-    flat: dict[str, np.ndarray] = {}
-    for lkey, arrays in link_payloads.items():
-        for name, arr in arrays.items():
-            flat[f"{lkey}__{name}"] = arr
-    with open(tmp_path, "wb") as fh:
-        np.savez_compressed(fh, **flat)
-    os.replace(tmp_path, shard_path)
+    tmp_path = unique_tmp_path(shard_path)
+    try:
+        flat: dict[str, np.ndarray] = {}
+        for lkey, arrays in link_payloads.items():
+            for name, arr in arrays.items():
+                flat[f"{lkey}__{name}"] = arr
+        with open(tmp_path, "wb") as fh:
+            np.savez_compressed(fh, **flat)
+        os.replace(tmp_path, shard_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    tmp = _unique_tmp_path(path)
-    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+def _unpack_path_slice(
+    container: Any,
+    prefix: str,
+    sl: slice,
+    carrier_freq: float,
+    *,
+    copy_arrays: bool,
+) -> Paths:
+    """Unpack one scene's CSR path slice from either an HDF5 group or an NPZ dict."""
+    toa_raw = container[f"{prefix}toa"][sl]
+    toa = np.asarray(toa_raw, dtype=np.float64)
+    if copy_arrays:
+        toa = toa.copy()
+    feat_key = f"{prefix}features"
+    if feat_key in container:
+        feat = np.asarray(container[feat_key][sl], dtype=np.float64)
+        power = np.ascontiguousarray(feat[:, 0])
+        phase = np.ascontiguousarray(feat[:, 1])
+        dod_theta = np.ascontiguousarray(feat[:, 2])
+        dod_phi = np.ascontiguousarray(feat[:, 3])
+        doa_theta = np.ascontiguousarray(feat[:, 4])
+        doa_phi = np.ascontiguousarray(feat[:, 5])
+        dop_vel = np.ascontiguousarray(feat[:, 6])
+        dop_acc = np.ascontiguousarray(feat[:, 7])
+    else:
+        def _arr(name: str) -> np.ndarray:
+            a = np.asarray(container[f"{prefix}{name}"][sl], dtype=np.float64)
+            return a.copy() if copy_arrays else a
+
+        power = _arr("power")
+        phase = _arr("phase")
+        dod_theta = _arr("dod_theta")
+        dod_phi = _arr("dod_phi")
+        doa_theta = _arr("doa_theta")
+        doa_phi = _arr("doa_phi")
+        dop_vel = _arr("doppler_vel")
+        dop_acc = _arr("doppler_acc")
+
+    los = np.asarray(container[f"{prefix}los"][sl], dtype=np.int8)
+    if copy_arrays:
+        los = los.copy()
+    return Paths(
+        power=power,
+        phase=phase,
+        toa=toa,
+        dod_theta=dod_theta,
+        dod_phi=dod_phi,
+        doa_theta=doa_theta,
+        doa_phi=doa_phi,
+        carrier_freq=carrier_freq,
+        doppler_vel=dop_vel,
+        doppler_acc=dop_acc,
+        los=los,
+        antenna_applied=False,
+    )
 
 
 def pack_scenario(
     scenario_root: str | Path,
     out_dir: str | Path,
     *,
-    shard_size: int = 500,
+    shard_size: int = DEFAULT_SHARD_SIZE,
     format: ShardFormat = "auto",
     scenes: list[int] | None = None,
     links: list[tuple[LinkType, int, int]] | None = None,
@@ -247,21 +304,10 @@ def pack_scenario(
     """
     if shard_size < 1:
         raise ValueError(f"shard_size must be >= 1, got {shard_size}.")
+    if max_num_paths is not None and int(max_num_paths) < 0:
+        raise ValueError(f"max_num_paths must be >= 0, got {max_num_paths}.")
 
-    resolved_fmt: Literal["h5", "npz"]
-    if format == "auto":
-        resolved_fmt = "h5" if _has_h5py() else "npz"
-    elif format == "h5":
-        if not _has_h5py():
-            raise ImportError(
-                "format='h5' requires h5py. Install with `pip install DeepVerse[io]` "
-                "or pass format='npz' for zero-dependency compressed shards."
-            )
-        resolved_fmt = "h5"
-    elif format == "npz":
-        resolved_fmt = "npz"
-    else:
-        raise ValueError(f"Unsupported shard format {format!r}; expected 'auto', 'h5', or 'npz'.")
+    resolved_fmt = resolve_shard_format(format)
 
     catalog = ScenarioCatalog.discover(scenario_root)
     if catalog.wireless_params is None:
@@ -279,8 +325,13 @@ def pack_scenario(
             if catalog.bs_ids_1based
             else list(range(catalog.wireless_params.num_bs))
         )
+        n_sc = len(target_scenes)
+        probe_sids = [
+            target_scenes[i]
+            for i in sorted({0, n_sc // 4, n_sc // 2, (3 * n_sc) // 4, n_sc - 1})
+        ]
         for tx in bs_indices:
-            if catalog.bs_bs_mat_path(target_scenes[0], tx).is_file():
+            if any(catalog.bs_bs_mat_path(sid, tx).is_file() for sid in probe_sids):
                 for rx in bs_indices:
                     target_links.append(("bs-bs", tx, rx))
             for ue in range(catalog.num_ue_estimate):
@@ -293,13 +344,31 @@ def pack_scenario(
 
     out_path = Path(out_dir).resolve()
     out_path.mkdir(parents=True, exist_ok=True)
+    if overwrite:
+        remove_stale_shards(out_path)
     manifest_path = out_path / "manifest.json"
 
     requested_link_keys = [_link_key(lt, tx, rx) for lt, tx, rx in target_links]
+    wp_dict = asdict(catalog.wireless_params)
     completed_shards: dict[str, dict[str, Any]] = {}
     if resume and not overwrite and manifest_path.is_file():
         existing = json.loads(manifest_path.read_text(encoding="utf-8"))
         existing_link_keys = [item["key"] for item in existing.get("links", [])]
+        if existing.get("scenario_name") != catalog.scenario_name:
+            raise ValueError(
+                f"Existing pack in {out_path} belongs to scenario {existing.get('scenario_name')!r}, "
+                f"not {catalog.scenario_name!r}. Pass overwrite=True to rebuild."
+            )
+        if existing.get("wireless_params") != wp_dict:
+            raise ValueError(
+                f"Existing pack in {out_path} has different wireless_params than "
+                f"{catalog.scenario_name!r}. Pass overwrite=True to rebuild."
+            )
+        if existing.get("scene_ids") != target_scenes:
+            raise ValueError(
+                f"Existing pack in {out_path} has different scene_ids than requested. "
+                "Pass overwrite=True to rebuild."
+            )
         if existing.get("format") != resolved_fmt or existing.get("shard_size") != shard_size:
             raise ValueError(
                 f"Existing pack in {out_path} has format={existing.get('format')!r}, "
@@ -326,7 +395,7 @@ def pack_scenario(
         "schema_version": SHARD_STORE_SCHEMA_VERSION,
         "format": resolved_fmt,
         "scenario_name": catalog.scenario_name,
-        "wireless_params": asdict(catalog.wireless_params),
+        "wireless_params": wp_dict,
         "scene_ids": target_scenes,
         "bs_ids_1based": catalog.bs_ids_1based,
         "num_ue": catalog.num_ue_estimate,
@@ -339,14 +408,7 @@ def pack_scenario(
     }
 
     shard_starts = list(range(0, len(target_scenes), shard_size))
-    pbar: Any = None
-    if progress:
-        try:
-            from tqdm import tqdm
-
-            pbar = tqdm(total=len(target_scenes), desc=f"Packing {catalog.scenario_name}", unit="scene")
-        except ImportError:
-            pbar = None
+    pbar = optional_tqdm(len(target_scenes), f"Packing {catalog.scenario_name}") if progress else None
 
     try:
         for shard_idx, start in enumerate(shard_starts):
@@ -368,7 +430,9 @@ def pack_scenario(
                 scene_results = []
                 for sid in shard_scenes:
                     scene_results.append(
-                        reader.load_scene_links(sid, target_links, max_num_paths=max_num_paths)
+                        reader.load_scene_links(
+                            sid, target_links, max_num_paths=max_num_paths, allow_missing=True
+                        )
                     )
                     if pbar is not None:
                         pbar.update(1)
@@ -390,6 +454,7 @@ def pack_scenario(
                                 sid,
                                 target_links,
                                 max_num_paths=max_num_paths,
+                                allow_missing=True,
                             )
                         )
                     while pending:
@@ -402,6 +467,7 @@ def pack_scenario(
                                     nxt,
                                     target_links,
                                     max_num_paths=max_num_paths,
+                                    allow_missing=True,
                                 )
                             )
                         except StopIteration:
@@ -431,13 +497,15 @@ def pack_scenario(
                     "num_scenes": len(shard_scenes),
                 }
             )
-            # Update manifest after each shard so interruptions resume cleanly
-            _atomic_write_json(manifest_path, {**manifest_base, "shards": shard_entries})
+            # Checkpoint manifest as in-progress (complete=False) for safe resume
+            atomic_write_json(
+                manifest_path, {**manifest_base, "complete": False, "shards": shard_entries}
+            )
     finally:
         if pbar is not None:
             pbar.close()
 
-    _atomic_write_json(manifest_path, {**manifest_base, "shards": shard_entries})
+    atomic_write_json(manifest_path, {**manifest_base, "complete": True, "shards": shard_entries})
     return out_path
 
 
@@ -448,8 +516,9 @@ class ShardedPathStore:
         self,
         store_dir: str | Path,
         *,
-        shard_cache_size: int = 32,
+        shard_cache_size: int | None = None,
         link_cache_maxsize: int = 0,
+        allow_partial: bool = False,
     ) -> None:
         self.store_dir = Path(store_dir).resolve()
         manifest_path = self.store_dir / "manifest.json"
@@ -462,9 +531,14 @@ class ShardedPathStore:
                 f"Directory {self.store_dir} is not a sharded_paths store "
                 f"(store_type={self.manifest.get('store_type')!r})."
             )
+        if self.manifest.get("schema_version") != SHARD_STORE_SCHEMA_VERSION:
+            raise ValueError(
+                f"Incompatible sharded_paths schema_version "
+                f"{self.manifest.get('schema_version')!r} (expected {SHARD_STORE_SCHEMA_VERSION})."
+            )
 
         self.format: Literal["h5", "npz"] = self.manifest["format"]
-        if self.format == "h5" and not _has_h5py():
+        if self.format == "h5" and not has_h5py():
             raise ImportError(
                 f"Store {self.store_dir} uses HDF5 shards; install h5py (`pip install DeepVerse[io]`)."
             )
@@ -472,20 +546,41 @@ class ShardedPathStore:
         self.scenario_name: str = self.manifest["scenario_name"]
         self.wireless_params = ScenarioParams(**self.manifest["wireless_params"])
         self.carrier_freq: float = self.wireless_params.carrier_freq
-        self.scene_ids: list[int] = list(self.manifest["scene_ids"])
         self.bs_ids_1based: list[int] = list(self.manifest["bs_ids_1based"])
         self.num_ue: int = int(self.manifest["num_ue"])
         self.available_links: set[str] = {item["key"] for item in self.manifest["links"]}
 
         # Map scene_id -> (shard_filename, local_scene_idx)
         self._scene_map: dict[int, tuple[str, int]] = {}
-        for sh in self.manifest["shards"]:
+        present_scene_ids: list[int] = []
+        for sh in self.manifest.get("shards", []):
             fname = sh["filename"]
             for local_i, sid in enumerate(sh["scene_ids"]):
-                self._scene_map[int(sid)] = (fname, local_i)
+                sid_i = int(sid)
+                self._scene_map[sid_i] = (fname, local_i)
+                present_scene_ids.append(sid_i)
 
-        self._shard_cache_size = max(1, int(shard_cache_size))
-        self._shard_cache: OrderedDict[str, Any] = OrderedDict()
+        declared_scene_ids = [int(s) for s in self.manifest["scene_ids"]]
+        is_complete = bool(self.manifest.get("complete", True)) and len(self._scene_map) == len(
+            declared_scene_ids
+        )
+        if not is_complete:
+            if not allow_partial:
+                raise RuntimeError(
+                    f"Sharded path store at {self.store_dir} is incomplete "
+                    f"({len(self._scene_map)}/{len(declared_scene_ids)} scenes packed). "
+                    "Re-run `pack_scenario(..., resume=True)` to finish or pass allow_partial=True."
+                )
+            self.scene_ids: list[int] = present_scene_ids
+        else:
+            self.scene_ids = declared_scene_ids
+
+        # Lightweight HDF5 handles can cache 32 shards; decompressed NPZ dicts default to 2 shards
+        default_cache = 32 if self.format == "h5" else 2
+        self._shard_cache_size = max(
+            1, int(default_cache if shard_cache_size is None else shard_cache_size)
+        )
+        self._handles = ShardHandleCache(self.format, self._shard_cache_size)
         # Lightweight per-(shard, link) metadata cache (offsets, tx_locs, rx_locs, distances, pl)
         self._meta_cache: dict[
             tuple[str, str], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
@@ -493,22 +588,14 @@ class ShardedPathStore:
         self._link_cache_maxsize = max(0, int(link_cache_maxsize))
         self._link_cache: OrderedDict[tuple[LinkType, int, int, int, int | None], LinkData] = OrderedDict()
         self._lock = Lock()
-        self._pid: int = os.getpid()
-
-    def _ensure_pid(self) -> None:
-        """Drop inherited HDF5 handles after os.fork() so child processes reopen cleanly."""
-        cur_pid = os.getpid()
-        if cur_pid != self._pid:
-            self._shard_cache = OrderedDict()
-            self._meta_cache = {}
-            self._link_cache = OrderedDict()
-            self._pid = cur_pid
+        self._allow_partial = bool(allow_partial)
 
     def __getstate__(self) -> dict[str, Any]:
         return {
             "store_dir": self.store_dir,
             "_shard_cache_size": self._shard_cache_size,
             "_link_cache_maxsize": self._link_cache_maxsize,
+            "_allow_partial": self._allow_partial,
         }
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -516,18 +603,13 @@ class ShardedPathStore:
             state["store_dir"],
             shard_cache_size=state["_shard_cache_size"],
             link_cache_maxsize=state["_link_cache_maxsize"],
+            allow_partial=state.get("_allow_partial", False),
         )
 
     def close(self) -> None:
         """Close any cached HDF5 file handles."""
+        self._handles.close()
         with self._lock:
-            for handle in self._shard_cache.values():
-                if hasattr(handle, "close"):
-                    try:
-                        handle.close()
-                    except Exception:
-                        pass
-            self._shard_cache.clear()
             self._meta_cache.clear()
             self._link_cache.clear()
 
@@ -537,39 +619,6 @@ class ShardedPathStore:
     def __exit__(self, *_: Any) -> None:
         self.close()
 
-    def _get_shard_locked(self, filename: str) -> Any:
-        self._ensure_pid()
-        cached = self._shard_cache.get(filename)
-        if cached is not None:
-            self._shard_cache.move_to_end(filename)
-            return cached
-
-        path = self.store_dir / filename
-        if self.format == "h5":
-            import h5py
-
-            handle: Any = h5py.File(path, "r")
-        else:
-            with np.load(path) as data:
-                handle = {k: data[k] for k in data.files}
-
-        self._shard_cache[filename] = handle
-        self._shard_cache.move_to_end(filename)
-        while len(self._shard_cache) > self._shard_cache_size:
-            evicted_name, evicted = self._shard_cache.popitem(last=False)
-            for mk in [k for k in self._meta_cache if k[0] == evicted_name]:
-                self._meta_cache.pop(mk, None)
-            if hasattr(evicted, "close"):
-                try:
-                    evicted.close()
-                except Exception:
-                    pass
-        return handle
-
-    def _get_shard(self, filename: str) -> Any:
-        with self._lock:
-            return self._get_shard_locked(filename)
-
     def _read_slice(
         self,
         filename: str,
@@ -577,10 +626,14 @@ class ShardedPathStore:
         local_idx: int,
         max_num_paths: int | None,
     ) -> tuple[Paths, np.ndarray, np.ndarray, float, float]:
+        if max_num_paths is not None and int(max_num_paths) < 0:
+            raise ValueError(f"max_num_paths must be >= 0, got {max_num_paths}.")
+        shard_path = self.store_dir / filename
+
         if self.format == "h5":
-            # Hold lock across handle lookup AND read (eliminates TOCTOU eviction race)
-            with self._lock:
-                shard = self._get_shard_locked(filename)
+            # Hold handle lock across lookup AND read (eliminates TOCTOU eviction race)
+            with self._handles.lock:
+                shard = self._handles.get_locked(shard_path)
                 grp = shard[lkey]
                 mkey = (filename, lkey)
                 meta = self._meta_cache.get(mkey)
@@ -592,6 +645,8 @@ class ShardedPathStore:
                         np.asarray(grp["distances"][:], dtype=np.float32),
                         np.asarray(grp["pathloss_db"][:], dtype=np.float32),
                     )
+                    if len(self._meta_cache) > max(64, 4 * self._shard_cache_size):
+                        self._meta_cache.clear()
                     self._meta_cache[mkey] = meta
                 offsets, tx_locs_arr, rx_locs_arr, dists_arr, pls_arr = meta
 
@@ -599,81 +654,30 @@ class ShardedPathStore:
                 p1 = int(offsets[local_idx + 1])
                 if max_num_paths is not None:
                     p1 = min(p1, p0 + int(max_num_paths))
-                sl = slice(p0, p1)
-                toa = np.asarray(grp["toa"][sl], dtype=np.float64)
-                if "features" in grp:
-                    feat = np.asarray(grp["features"][sl], dtype=np.float64)
-                    power = np.ascontiguousarray(feat[:, 0])
-                    phase = np.ascontiguousarray(feat[:, 1])
-                    dod_theta = np.ascontiguousarray(feat[:, 2])
-                    dod_phi = np.ascontiguousarray(feat[:, 3])
-                    doa_theta = np.ascontiguousarray(feat[:, 4])
-                    doa_phi = np.ascontiguousarray(feat[:, 5])
-                    dop_vel = np.ascontiguousarray(feat[:, 6])
-                    dop_acc = np.ascontiguousarray(feat[:, 7])
-                else:
-                    power = np.asarray(grp["power"][sl], dtype=np.float64)
-                    phase = np.asarray(grp["phase"][sl], dtype=np.float64)
-                    dod_theta = np.asarray(grp["dod_theta"][sl], dtype=np.float64)
-                    dod_phi = np.asarray(grp["dod_phi"][sl], dtype=np.float64)
-                    doa_theta = np.asarray(grp["doa_theta"][sl], dtype=np.float64)
-                    doa_phi = np.asarray(grp["doa_phi"][sl], dtype=np.float64)
-                    dop_vel = np.asarray(grp["doppler_vel"][sl], dtype=np.float64)
-                    dop_acc = np.asarray(grp["doppler_acc"][sl], dtype=np.float64)
-                los = np.asarray(grp["los"][sl], dtype=np.int8)
+                paths = _unpack_path_slice(
+                    grp, "", slice(p0, p1), self.carrier_freq, copy_arrays=False
+                )
                 tx_loc = tx_locs_arr[local_idx].copy()
                 rx_loc = rx_locs_arr[local_idx].copy()
                 dist = float(dists_arr[local_idx])
                 pl = float(pls_arr[local_idx])
         else:
-            shard = self._get_shard(filename)
+            with self._handles.lock:
+                shard = self._handles.get_locked(shard_path)
             prefix = f"{lkey}__"
             offsets = shard[f"{prefix}offsets"]
             p0 = int(offsets[local_idx])
             p1 = int(offsets[local_idx + 1])
             if max_num_paths is not None:
                 p1 = min(p1, p0 + int(max_num_paths))
-            sl = slice(p0, p1)
-            toa = shard[f"{prefix}toa"][sl].astype(np.float64, copy=True)
-            if f"{prefix}features" in shard:
-                feat = shard[f"{prefix}features"][sl].astype(np.float64, copy=False)
-                power = np.ascontiguousarray(feat[:, 0])
-                phase = np.ascontiguousarray(feat[:, 1])
-                dod_theta = np.ascontiguousarray(feat[:, 2])
-                dod_phi = np.ascontiguousarray(feat[:, 3])
-                doa_theta = np.ascontiguousarray(feat[:, 4])
-                doa_phi = np.ascontiguousarray(feat[:, 5])
-                dop_vel = np.ascontiguousarray(feat[:, 6])
-                dop_acc = np.ascontiguousarray(feat[:, 7])
-            else:
-                power = shard[f"{prefix}power"][sl].astype(np.float64, copy=True)
-                phase = shard[f"{prefix}phase"][sl].astype(np.float64, copy=True)
-                dod_theta = shard[f"{prefix}dod_theta"][sl].astype(np.float64, copy=True)
-                dod_phi = shard[f"{prefix}dod_phi"][sl].astype(np.float64, copy=True)
-                doa_theta = shard[f"{prefix}doa_theta"][sl].astype(np.float64, copy=True)
-                doa_phi = shard[f"{prefix}doa_phi"][sl].astype(np.float64, copy=True)
-                dop_vel = shard[f"{prefix}doppler_vel"][sl].astype(np.float64, copy=True)
-                dop_acc = shard[f"{prefix}doppler_acc"][sl].astype(np.float64, copy=True)
-            los = shard[f"{prefix}los"][sl].astype(np.int8, copy=True)
+            paths = _unpack_path_slice(
+                shard, prefix, slice(p0, p1), self.carrier_freq, copy_arrays=True
+            )
             tx_loc = shard[f"{prefix}tx_locs"][local_idx].astype(np.float64, copy=True)
             rx_loc = shard[f"{prefix}rx_locs"][local_idx].astype(np.float64, copy=True)
             dist = float(shard[f"{prefix}distances"][local_idx])
             pl = float(shard[f"{prefix}pathloss_db"][local_idx])
 
-        paths = Paths(
-            power=power,
-            phase=phase,
-            toa=toa,
-            dod_theta=dod_theta,
-            dod_phi=dod_phi,
-            doa_theta=doa_theta,
-            doa_phi=doa_phi,
-            carrier_freq=self.carrier_freq,
-            doppler_vel=dop_vel,
-            doppler_acc=dop_acc,
-            los=los,
-            antenna_applied=False,
-        )
         return paths, tx_loc, rx_loc, dist, pl
 
     def load_link(
@@ -685,6 +689,8 @@ class ShardedPathStore:
         *,
         max_num_paths: int | None = None,
     ) -> LinkData:
+        if int(tx_idx) < 0 or int(rx_idx) < 0:
+            raise IndexError(f"Link indices must be >= 0, got tx_idx={tx_idx}, rx_idx={rx_idx}.")
         key: tuple[LinkType, int, int, int, int | None] = (
             link_type,
             int(scene_id),
@@ -763,13 +769,12 @@ class ShardedPathStore:
         rx_idx: int = 0,
         max_num_paths: int | None = None,
         num_workers: int = 1,
+        max_prefetch: int | None = None,
     ) -> Iterator[LinkData]:
-        ids = list(scene_ids)
-        if not ids:
-            return
+        it = iter(scene_ids)
         # Sharded reads are already contiguous in memory/OS page cache; avoid HDF5 thread contention
-        if num_workers <= 1 or self.format == "h5" or len(ids) == 1:
-            for sid in ids:
+        if num_workers <= 1 or self.format == "h5":
+            for sid in it:
                 yield self.load_link(
                     sid,
                     link_type=link_type,
@@ -779,23 +784,55 @@ class ShardedPathStore:
                 )
             return
 
-        with ThreadPoolExecutor(max_workers=int(num_workers)) as pool:
-            yield from pool.map(
-                lambda sid: self.load_link(
-                    sid,
-                    link_type=link_type,
-                    tx_idx=tx_idx,
-                    rx_idx=rx_idx,
-                    max_num_paths=max_num_paths,
-                ),
-                ids,
-            )
+        workers = int(num_workers)
+        window = max(2, 2 * workers) if max_prefetch is None else max(1, int(max_prefetch))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            pending: deque[Future[LinkData]] = deque()
+            for _ in range(window):
+                try:
+                    sid = next(it)
+                except StopIteration:
+                    break
+                pending.append(
+                    pool.submit(
+                        self.load_link,
+                        sid,
+                        link_type=link_type,
+                        tx_idx=tx_idx,
+                        rx_idx=rx_idx,
+                        max_num_paths=max_num_paths,
+                    )
+                )
+            while pending:
+                fut = pending.popleft()
+                try:
+                    nxt = next(it)
+                    pending.append(
+                        pool.submit(
+                            self.load_link,
+                            nxt,
+                            link_type=link_type,
+                            tx_idx=tx_idx,
+                            rx_idx=rx_idx,
+                            max_num_paths=max_num_paths,
+                        )
+                    )
+                except StopIteration:
+                    pass
+                yield fut.result()
+
+    def __repr__(self) -> str:
+        return (
+            f"ShardedPathStore(scenario={self.scenario_name!r}, format={self.format!r}, "
+            f"scenes={len(self.scene_ids)}, links={len(self.available_links)})"
+        )
 
 
 def open_path_store(
     path: str | Path,
     *,
     cache_maxsize: int = 0,
+    catalog: ScenarioCatalog | None = None,
 ) -> MatPathReader | ShardedPathStore:
     """Open either a raw per-scene ``.mat`` scenario folder or a packed sharded store."""
     root = Path(path).resolve()
@@ -805,5 +842,5 @@ def open_path_store(
         if manifest.get("store_type") == "sharded_paths":
             return ShardedPathStore(root, link_cache_maxsize=cache_maxsize)
 
-    catalog = ScenarioCatalog.discover(root)
-    return MatPathReader(catalog, cache_maxsize=cache_maxsize)
+    cat = catalog if catalog is not None else ScenarioCatalog.discover(root)
+    return MatPathReader(cat, cache_maxsize=cache_maxsize)

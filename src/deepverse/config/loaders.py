@@ -12,6 +12,8 @@ from typing import Any
 
 import yaml
 
+from ..io._shard_utils import atomic_write_text
+from ..physics.constants import CONFIG_EXTENSIONS
 from .schema import (
     AntennaConfig,
     CommConfig,
@@ -107,9 +109,36 @@ def _parse_matlab_value(raw_expr: str) -> Any:
         if ok:
             return parsed_items
 
-    # Normalize standalone MATLAB booleans inside nested Python literals
-    norm_expr = re.sub(r"\btrue\b", "True", expr)
-    norm_expr = re.sub(r"\bfalse\b", "False", norm_expr)
+    # Normalize standalone MATLAB booleans only outside quoted string literals
+    def _replace_bools_outside_quotes(text: str) -> str:
+        parts: list[str] = []
+        i = 0
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            if ch in ("'", '"'):
+                j = i + 1
+                while j < n:
+                    if text[j] == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if text[j] == ch:
+                        j += 1
+                        break
+                    j += 1
+                parts.append(text[i:j])
+                i = j
+            else:
+                j = i
+                while j < n and text[j] not in ("'", '"'):
+                    j += 1
+                seg = re.sub(r"\btrue\b", "True", text[i:j])
+                seg = re.sub(r"\bfalse\b", "False", seg)
+                parts.append(seg)
+                i = j
+        return "".join(parts)
+
+    norm_expr = _replace_bools_outside_quotes(expr)
     try:
         return ast.literal_eval(norm_expr)
     except (SyntaxError, ValueError) as exc:
@@ -175,10 +204,21 @@ def _normalize_antenna_dict(ant: Any) -> Any:
     return out
 
 
-def normalize_legacy_dict(raw: dict[str, Any]) -> dict[str, Any]:
+def normalize_legacy_dict(
+    raw: dict[str, Any],
+    *,
+    prune_unknown: bool = True,
+) -> dict[str, Any]:
     """Normalize a legacy DeepVerse 0.x config dictionary into the DeepVerse 1.0 schema layout.
 
-    Safe to call on dictionaries that already follow the 1.0 schema.
+    Parameters
+    ----------
+    raw : dict[str, Any]
+        Raw parsed config dictionary.
+    prune_unknown : bool
+        If True (used for legacy ``.m`` configs), unknown legacy keys are warned and stripped.
+        If False (used for strict 1.0 ``.yaml``/``.json`` files), unknown keys are preserved
+        so Pydantic's ``extra="forbid"`` catches typos loudly.
     """
     data = copy.deepcopy(raw)
 
@@ -188,29 +228,29 @@ def normalize_legacy_dict(raw: dict[str, Any]) -> dict[str, Any]:
         sensors.setdefault("camera", bool(data.pop("camera")))
     if "camera_id" in data:
         cam_ids = data.pop("camera_id")
-        if isinstance(cam_ids, (int, str)):
+        if isinstance(cam_ids, (int, str)) and not isinstance(cam_ids, bool):
             cam_ids = [cam_ids]
         sensors.setdefault("camera_ids", cam_ids)
-    if "camera_ids" in sensors and isinstance(sensors["camera_ids"], (int, str)):
+    if "camera_ids" in sensors and isinstance(sensors["camera_ids"], (int, str)) and not isinstance(sensors["camera_ids"], bool):
         sensors["camera_ids"] = [sensors["camera_ids"]]
     if "lidar" in data:
         sensors.setdefault("lidar", bool(data.pop("lidar")))
     if "lidar_id" in data:
         lidar_ids = data.pop("lidar_id")
-        if isinstance(lidar_ids, (int, str)):
+        if isinstance(lidar_ids, (int, str)) and not isinstance(lidar_ids, bool):
             lidar_ids = [lidar_ids]
         sensors.setdefault("lidar_ids", lidar_ids)
-    if "lidar_ids" in sensors and isinstance(sensors["lidar_ids"], (int, str)):
+    if "lidar_ids" in sensors and isinstance(sensors["lidar_ids"], (int, str)) and not isinstance(sensors["lidar_ids"], bool):
         sensors["lidar_ids"] = [sensors["lidar_ids"]]
     if "position" in data:
         sensors.setdefault("position", bool(data.pop("position")))
     if sensors:
         data["sensors"] = sensors
 
-    # Coerce basestations / scenes if scalar
-    if "basestations" in data and isinstance(data["basestations"], int):
+    # Coerce basestations / scenes if scalar int (never bool)
+    if "basestations" in data and isinstance(data["basestations"], int) and not isinstance(data["basestations"], bool):
         data["basestations"] = [data["basestations"]]
-    if "scenes" in data and isinstance(data["scenes"], int):
+    if "scenes" in data and isinstance(data["scenes"], int) and not isinstance(data["scenes"], bool):
         data["scenes"] = [data["scenes"]]
 
     # Communication block
@@ -227,6 +267,8 @@ def normalize_legacy_dict(raw: dict[str, Any]) -> dict[str, Any]:
             comm.setdefault("generate_ofdm_channels", bool(comm.pop("generate_OFDM_channels")))
 
         rx_filter_legacy = comm.pop("activate_RX_filter", None)
+        if rx_filter_legacy is not None and not isinstance(comm.get("ofdm"), dict):
+            comm["ofdm"] = {}
         if isinstance(comm.get("ofdm"), dict):
             ofdm = comm["ofdm"]
             if "bandwidth" in ofdm and "bandwidth_hz" not in ofdm:
@@ -236,7 +278,11 @@ def normalize_legacy_dict(raw: dict[str, Any]) -> dict[str, Any]:
                 ofdm["rx_filter"] = bool(ofdm.pop("RX_filter"))
             if rx_filter_legacy is not None and "rx_filter" not in ofdm:
                 ofdm["rx_filter"] = bool(rx_filter_legacy)
-            if "selected_subcarriers" in ofdm and isinstance(ofdm["selected_subcarriers"], int):
+            if (
+                "selected_subcarriers" in ofdm
+                and isinstance(ofdm["selected_subcarriers"], int)
+                and not isinstance(ofdm["selected_subcarriers"], bool)
+            ):
                 ofdm["selected_subcarriers"] = [ofdm["selected_subcarriers"]]
 
         for key in ("bs_antenna", "ue_antenna"):
@@ -259,50 +305,63 @@ def normalize_legacy_dict(raw: dict[str, Any]) -> dict[str, Any]:
             if key in radar:
                 radar[key] = _normalize_antenna_dict(radar[key])
 
-    def _prune_unknown(mapping: Any, model_cls: type, prefix: str = "") -> None:
-        if isinstance(mapping, list):
-            for idx, item in enumerate(mapping):
-                _prune_unknown(item, model_cls, prefix=f"{prefix}[{idx}]")
-            return
-        if not isinstance(mapping, dict):
-            return
-        allowed = set(model_cls.model_fields.keys())
-        for k in list(mapping.keys()):
-            if k not in allowed:
-                full = f"{prefix}.{k}" if prefix else k
-                warnings.warn(
-                    f"Ignoring unknown legacy config key {full!r} (not part of DeepVerse 1.0 schema).",
-                    UserWarning,
-                    stacklevel=3,
-                )
-                mapping.pop(k)
+    if prune_unknown:
+        def _prune_unknown(mapping: Any, model_cls: type, prefix: str = "") -> None:
+            if isinstance(mapping, list):
+                for idx, item in enumerate(mapping):
+                    _prune_unknown(item, model_cls, prefix=f"{prefix}[{idx}]")
+                return
+            if not isinstance(mapping, dict):
+                return
+            allowed = set(model_cls.model_fields.keys())
+            for k in list(mapping.keys()):
+                if k not in allowed:
+                    full = f"{prefix}.{k}" if prefix else k
+                    warnings.warn(
+                        f"Ignoring unknown legacy config key {full!r} (not part of DeepVerse 1.0 schema).",
+                        UserWarning,
+                        stacklevel=3,
+                    )
+                    mapping.pop(k)
 
-    _prune_unknown(data, DeepVerseConfig)
-    if isinstance(data.get("sensors"), dict):
-        _prune_unknown(data["sensors"], SensorConfig, "sensors")
-    if isinstance(data.get("comm"), dict):
-        _prune_unknown(data["comm"], CommConfig, "comm")
-        _prune_unknown(data["comm"].get("ofdm"), OFDMConfig, "comm.ofdm")
-        _prune_unknown(data["comm"].get("impairments"), RFImpairmentsConfig, "comm.impairments")
-        _prune_unknown(data["comm"].get("bs_antenna"), AntennaConfig, "comm.bs_antenna")
-        _prune_unknown(data["comm"].get("ue_antenna"), AntennaConfig, "comm.ue_antenna")
-    if isinstance(data.get("radar"), dict):
-        _prune_unknown(data["radar"], RadarConfig, "radar")
-        _prune_unknown(data["radar"].get("fmcw"), FMCWConfig, "radar.fmcw")
-        _prune_unknown(data["radar"].get("impairments"), RFImpairmentsConfig, "radar.impairments")
-        _prune_unknown(data["radar"].get("tx_antenna"), AntennaConfig, "radar.tx_antenna")
-        _prune_unknown(data["radar"].get("rx_antenna"), AntennaConfig, "radar.rx_antenna")
+        _prune_unknown(data, DeepVerseConfig)
+        if isinstance(data.get("sensors"), dict):
+            _prune_unknown(data["sensors"], SensorConfig, "sensors")
+        if isinstance(data.get("comm"), dict):
+            _prune_unknown(data["comm"], CommConfig, "comm")
+            _prune_unknown(data["comm"].get("ofdm"), OFDMConfig, "comm.ofdm")
+            _prune_unknown(data["comm"].get("impairments"), RFImpairmentsConfig, "comm.impairments")
+            _prune_unknown(data["comm"].get("bs_antenna"), AntennaConfig, "comm.bs_antenna")
+            _prune_unknown(data["comm"].get("ue_antenna"), AntennaConfig, "comm.ue_antenna")
+        if isinstance(data.get("radar"), dict):
+            _prune_unknown(data["radar"], RadarConfig, "radar")
+            _prune_unknown(data["radar"].get("fmcw"), FMCWConfig, "radar.fmcw")
+            _prune_unknown(data["radar"].get("impairments"), RFImpairmentsConfig, "radar.impairments")
+            _prune_unknown(data["radar"].get("tx_antenna"), AntennaConfig, "radar.tx_antenna")
+            _prune_unknown(data["radar"].get("rx_antenna"), AntennaConfig, "radar.rx_antenna")
 
     return data
 
 
-def load_config(source: str | Path | dict[str, Any] | DeepVerseConfig) -> DeepVerseConfig:
-    """Load and validate a DeepVerse configuration from YAML, JSON, legacy ``.m``, or dict."""
+def load_config(
+    source: str | Path | dict[str, Any] | DeepVerseConfig,
+    *,
+    strict: bool | None = None,
+) -> DeepVerseConfig:
+    """Load and validate a DeepVerse configuration from YAML, JSON, legacy ``.m``, or dict.
+
+    Parameters
+    ----------
+    strict : bool | None
+        If True, unknown keys raise Pydantic ``ValidationError`` (default for 1.0 ``.yaml``/``.yml``/``.json``/dict).
+        If False, unknown legacy keys are warned and pruned (default for legacy ``.m`` files).
+    """
     if isinstance(source, DeepVerseConfig):
         return source.model_copy(deep=True)
 
     if isinstance(source, dict):
-        return DeepVerseConfig.model_validate(normalize_legacy_dict(source))
+        prune = False if strict is None else (not strict)
+        return DeepVerseConfig.model_validate(normalize_legacy_dict(source, prune_unknown=prune))
 
     path = Path(source)
     if not path.is_file():
@@ -319,28 +378,35 @@ def load_config(source: str | Path | dict[str, Any] | DeepVerseConfig) -> DeepVe
         raw = parse_legacy_matlab_config(text)
     else:
         raise ValueError(
-            f"Unsupported config format {suffix!r}. Supported extensions: .yaml, .yml, .json, .m"
+            f"Unsupported config format {suffix!r}. Supported extensions: {', '.join(CONFIG_EXTENSIONS)}"
         )
 
     if not isinstance(raw, dict):
         raise ValueError(f"Expected top-level mapping in config file {path}, got {type(raw).__name__}.")
 
-    return DeepVerseConfig.model_validate(normalize_legacy_dict(raw))
+    is_legacy_m = suffix == ".m"
+    prune = is_legacy_m if strict is None else (not strict)
+    return DeepVerseConfig.model_validate(normalize_legacy_dict(raw, prune_unknown=prune))
 
 
 def save_config(config: DeepVerseConfig, path: str | Path) -> Path:
-    """Serialize a DeepVerseConfig to YAML or JSON."""
+    """Atomically serialize a DeepVerseConfig to YAML or JSON."""
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     suffix = out_path.suffix.lower()
     payload = config.model_dump(mode="json")
 
     if suffix in (".yaml", ".yml"):
-        out_path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+        atomic_write_text(out_path, yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
     elif suffix == ".json":
-        out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        atomic_write_text(out_path, json.dumps(payload, indent=2), encoding="utf-8")
     else:
         raise ValueError(
             f"Unsupported save format {suffix!r}. Supported extensions: .yaml, .yml, .json"
         )
+    # Invalidate stale catalog.json if saving a config inside a scenario's param/ folder
+    if out_path.parent.name == "param":
+        stale_catalog = out_path.parent / "catalog.json"
+        if stale_catalog.is_file():
+            stale_catalog.unlink(missing_ok=True)
     return out_path

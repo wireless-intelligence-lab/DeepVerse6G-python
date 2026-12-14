@@ -1,13 +1,17 @@
-"""Lazy LiDAR point-cloud loader (pure-NumPy .ply/.npy/.bin + optional Open3D fallback)."""
+"""Lazy LiDAR point-cloud loader (pure-NumPy .pcd/.ply/.npy/.bin + optional Open3D fallback)."""
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 
-from ..io.catalog import ScenarioCatalog, SensorEntry
+from ..io.catalog import ScenarioCatalog
+from ._base import _BaseSensorLoader
+
+
+class _UnsupportedPointCloudLayout(ValueError):
+    """Raised when a .ply/.pcd uses an exotic layout (e.g. binary_compressed) needing Open3D."""
 
 _PLY_TYPE_MAP: dict[str, str] = {
     "char": "i1",
@@ -27,6 +31,13 @@ _PLY_TYPE_MAP: dict[str, str] = {
     "double": "f8",
     "float64": "f8",
 }
+
+
+def _select_ply_columns(cols: list[str]) -> list[str]:
+    if all(c in cols for c in ("x", "y", "z")):
+        extra = [c for c in ("intensity", "i") if c in cols][:1]
+        return ["x", "y", "z"] + extra
+    return cols[:3]
 
 
 def _read_ply_numpy(path: Path) -> np.ndarray:
@@ -60,38 +71,41 @@ def _read_ply_numpy(path: Path) -> np.ndarray:
         if vertex_count == 0:
             return np.empty((0, 3), dtype=np.float32)
 
+        cols = [name for name, _ in vertex_props]
+        selected_cols = _select_ply_columns(cols) if cols else []
+
         if fmt == "ascii":
             data = np.loadtxt(fh, dtype=np.float32, max_rows=vertex_count)
             if data.ndim == 1:
                 data = data.reshape(1, -1)
-            return data[:, : max(3, min(4, data.shape[1]))]
+            if selected_cols and len(cols) <= data.shape[1]:
+                idx = [cols.index(c) for c in selected_cols]
+                return np.ascontiguousarray(data[:, idx], dtype=np.float32)
+            return np.ascontiguousarray(data[:, : max(3, min(4, data.shape[1]))], dtype=np.float32)
 
         if fmt in ("binary_little_endian", "binary_big_endian"):
             endian = "<" if fmt == "binary_little_endian" else ">"
-            cols = [name for name, _ in vertex_props]
+            if any(pt not in _PLY_TYPE_MAP for _, pt in vertex_props):
+                raise _UnsupportedPointCloudLayout(f"Unsupported PLY property type in {path}.")
             # Fast contiguous <f4 path when all vertex properties are float32
             if all(_PLY_TYPE_MAP.get(pt) == "f4" for _, pt in vertex_props):
                 n_cols = len(vertex_props)
                 raw = np.fromfile(fh, dtype=endian + "f4", count=vertex_count * n_cols)
+                if raw.size != vertex_count * n_cols:
+                    raise ValueError(f"Truncated binary PLY payload in {path}.")
                 mat = raw.reshape(vertex_count, n_cols)
-                if all(c in cols for c in ("x", "y", "z")):
-                    extra = [c for c in ("intensity", "i") if c in cols][:1]
-                    idx = [cols.index(c) for c in (["x", "y", "z"] + extra)]
-                    return np.ascontiguousarray(mat[:, idx], dtype=np.float32)
-                return np.ascontiguousarray(mat[:, :3], dtype=np.float32)
+                idx = [cols.index(c) for c in selected_cols]
+                return np.ascontiguousarray(mat[:, idx], dtype=np.float32)
 
             dt = np.dtype(
                 [(name, endian + _PLY_TYPE_MAP[ptype]) for name, ptype in vertex_props]
             )
             structured = np.fromfile(fh, dtype=dt, count=vertex_count)
-            xyz_cols = ["x", "y", "z"]
-            if all(c in cols for c in xyz_cols):
-                extra = [c for c in ("intensity", "i") if c in cols][:1]
-                selected = xyz_cols + extra
-                return np.column_stack([structured[c].astype(np.float32) for c in selected])
-            return np.column_stack([structured[c].astype(np.float32) for c in cols[:3]])
+            if structured.size != vertex_count:
+                raise ValueError(f"Truncated binary PLY payload in {path}.")
+            return np.column_stack([structured[c].astype(np.float32) for c in selected_cols])
 
-    raise ValueError(f"Unsupported PLY format {fmt!r} in {path}.")
+    raise _UnsupportedPointCloudLayout(f"Unsupported PLY format {fmt!r} in {path}.")
 
 
 def _read_pcd_numpy(path: Path) -> np.ndarray:
@@ -101,7 +115,9 @@ def _read_pcd_numpy(path: Path) -> np.ndarray:
         sizes: list[int] = []
         types: list[str] = []
         counts: list[int] = []
-        n_points: int = 0
+        n_points: int | None = None
+        width: int = 0
+        height: int = 1
         data_mode: str | None = None
 
         while True:
@@ -121,26 +137,39 @@ def _read_pcd_numpy(path: Path) -> np.ndarray:
                 types = [x.upper() for x in parts[1:]]
             elif key == "COUNT":
                 counts = [int(x) for x in parts[1:]]
+            elif key == "WIDTH":
+                width = int(parts[1])
+            elif key == "HEIGHT":
+                height = int(parts[1])
             elif key == "POINTS":
                 n_points = int(parts[1])
             elif key == "DATA":
                 data_mode = parts[1].lower()
                 break
 
+        if n_points is None:
+            n_points = width * height
         if n_points == 0:
             return np.empty((0, 3), dtype=np.float32)
 
         if not counts:
             counts = [1] * len(fields)
 
-        # Resolve column indices for x, y, z (default to first 3 columns if unnamed)
+        # Cumulative ASCII/flat column start offset for each field (handles COUNT > 1)
+        col_offsets: list[int] = []
+        off = 0
+        for c in counts:
+            col_offsets.append(off)
+            off += c
+
         lower_fields = [f.lower() for f in fields]
         if all(c in lower_fields for c in ("x", "y", "z")):
-            xyz_names = [fields[lower_fields.index(c)] for c in ("x", "y", "z")]
-            xyz_idx = [lower_fields.index(c) for c in ("x", "y", "z")]
+            xyz_pos = [lower_fields.index(c) for c in ("x", "y", "z")]
+            xyz_names = [fields[i] for i in xyz_pos]
+            xyz_col_idx = [col_offsets[i] for i in xyz_pos]
         else:
             xyz_names = fields[:3]
-            xyz_idx = [0, 1, 2]
+            xyz_col_idx = col_offsets[:3] if len(col_offsets) >= 3 else [0, 1, 2]
 
         if data_mode == "ascii":
             total_cols = sum(counts)
@@ -148,9 +177,9 @@ def _read_pcd_numpy(path: Path) -> np.ndarray:
             flat = np.fromstring(text, sep=" ", dtype=np.float32)
             if total_cols > 0 and flat.size >= n_points * total_cols:
                 mat = flat[: n_points * total_cols].reshape(n_points, total_cols)
-                return np.ascontiguousarray(mat[:, xyz_idx], dtype=np.float32)
+                return np.ascontiguousarray(mat[:, xyz_col_idx], dtype=np.float32)
             # Fallback to line-based parsing if non-numeric trailing columns exist
-            rows = np.loadtxt(text.splitlines(), dtype=np.float32, usecols=xyz_idx, ndmin=2)
+            rows = np.loadtxt(text.splitlines(), dtype=np.float32, usecols=xyz_col_idx, ndmin=2)
             return rows
 
         if data_mode == "binary":
@@ -161,21 +190,27 @@ def _read_pcd_numpy(path: Path) -> np.ndarray:
             ):
                 n_cols = len(fields)
                 raw = np.fromfile(fh, dtype="<f4", count=n_points * n_cols)
+                if raw.size != n_points * n_cols:
+                    raise ValueError(f"Truncated binary PCD payload in {path}.")
                 mat = raw.reshape(n_points, n_cols)
-                return np.ascontiguousarray(mat[:, xyz_idx], dtype=np.float32)
+                return np.ascontiguousarray(mat[:, xyz_col_idx], dtype=np.float32)
 
             type_char = {"F": "f", "I": "i", "U": "u"}
             dtype_spec = []
             for fname, fsize, ftype, fcount in zip(fields, sizes, types, counts):
+                if ftype not in type_char:
+                    raise _UnsupportedPointCloudLayout(f"Unsupported PCD TYPE {ftype!r} in {path}.")
                 base = f"<{type_char[ftype]}{fsize}"
                 dtype_spec.append((fname, base) if fcount == 1 else (fname, base, (fcount,)))
             structured = np.fromfile(fh, dtype=np.dtype(dtype_spec), count=n_points)
+            if structured.size != n_points:
+                raise ValueError(f"Truncated binary PCD payload in {path}.")
             return np.column_stack([structured[c].astype(np.float32) for c in xyz_names])
 
-    raise ValueError(f"Unsupported PCD DATA mode {data_mode!r} in {path}.")
+    raise _UnsupportedPointCloudLayout(f"Unsupported PCD DATA mode {data_mode!r} in {path}.")
 
 
-def load_point_cloud(path: Path, *, num_cols: int | None = None) -> np.ndarray:
+def load_point_cloud(path: str | Path, *, num_cols: int | None = None) -> np.ndarray:
     """Load a LiDAR scan (``.pcd``, ``.ply``, ``.npy``, or ``.bin``) as float32 ``(N, C)``.
 
     Parameters
@@ -184,16 +219,19 @@ def load_point_cloud(path: Path, *, num_cols: int | None = None) -> np.ndarray:
         Explicit column count for raw headerless ``.bin`` files (e.g., ``3`` for XYZ or
         ``4`` for KITTI XYZI). When ``None``, infers 4 if divisible by 4 else 3.
     """
-    suffix = path.suffix.lower()
+    fpath = Path(path)
+    if not fpath.is_file():
+        raise FileNotFoundError(f"Point cloud file not found: {fpath}")
+    suffix = fpath.suffix.lower()
     if suffix == ".npy":
-        return np.asarray(np.load(path), dtype=np.float32)
+        return np.asarray(np.load(fpath), dtype=np.float32)
     if suffix == ".bin":
-        raw = np.fromfile(path, dtype=np.float32)
+        raw = np.fromfile(fpath, dtype=np.float32)
         if num_cols is not None:
             cols = int(num_cols)
             if cols < 1 or raw.size % cols != 0:
                 raise ValueError(
-                    f"Binary point cloud {path} has {raw.size} float32 values, "
+                    f"Binary point cloud {fpath} has {raw.size} float32 values, "
                     f"not divisible by num_cols={cols}."
                 )
             return raw.reshape(-1, cols)
@@ -202,79 +240,40 @@ def load_point_cloud(path: Path, *, num_cols: int | None = None) -> np.ndarray:
         if raw.size % 3 == 0:
             return raw.reshape(-1, 3)
         raise ValueError(
-            f"Binary point cloud {path} has {raw.size} float32 values (not divisible by 4 or 3); "
+            f"Binary point cloud {fpath} has {raw.size} float32 values (not divisible by 4 or 3); "
             "specify num_cols explicitly."
         )
+    fallback_err: Exception | None = None
     if suffix == ".ply":
         try:
-            return _read_ply_numpy(path)
-        except Exception:
-            pass  # Fall through to open3d if exotic PLY layout
-    if suffix == ".pcd":
+            return _read_ply_numpy(fpath)
+        except _UnsupportedPointCloudLayout as exc:
+            fallback_err = exc
+    elif suffix == ".pcd":
         try:
-            return _read_pcd_numpy(path)
-        except Exception:
-            pass  # Fall through to open3d for binary_compressed PCD
+            return _read_pcd_numpy(fpath)
+        except _UnsupportedPointCloudLayout as exc:
+            fallback_err = exc
 
     try:
         import open3d as o3d
 
-        pcd = o3d.io.read_point_cloud(str(path))
+        pcd = o3d.io.read_point_cloud(str(fpath))
         return np.asarray(pcd.points, dtype=np.float32)
     except ImportError as exc:
+        detail = f" ({fallback_err})" if fallback_err is not None else ""
         raise ImportError(
-            f"Reading {suffix!r} point cloud {path} requires open3d (`pip install DeepVerse[vis]`)."
+            f"Reading {suffix!r} point cloud {fpath}{detail} requires open3d (`pip install DeepVerse[vis]`)."
         ) from exc
 
 
-class LiDARLoader:
+class LiDARLoader(_BaseSensorLoader):
     """Lazy per-scene LiDAR point-cloud loader backed by ``ScenarioCatalog``."""
 
+    _label = "LiDAR"
+
     def __init__(self, catalog: ScenarioCatalog) -> None:
-        self.catalog = catalog
-        self._entries: list[SensorEntry] = list(catalog.lidars)
-        self._id_to_idx: dict[str, int] = {e.sensor_id: i for i, e in enumerate(self._entries)}
-        self._files_cache: dict[int, list[Path]] = {}
-
-    @property
-    def num_sensors(self) -> int:
-        return len(self._entries)
-
-    @property
-    def sensor_ids(self) -> list[str]:
-        return [e.sensor_id for e in self._entries]
-
-    def _resolve_idx(self, sensor: int | str) -> int:
-        if isinstance(sensor, str):
-            if sensor not in self._id_to_idx:
-                raise KeyError(
-                    f"Unknown LiDAR sensor {sensor!r}. Available: {self.sensor_ids}."
-                )
-            return self._id_to_idx[sensor]
-        idx = int(sensor)
-        if idx < 0 or idx >= self.num_sensors:
-            raise IndexError(
-                f"LiDAR sensor index {idx} out of range [0, {self.num_sensors})."
-            )
-        return idx
-
-    def _files_for(self, idx: int) -> list[Path]:
-        if idx not in self._files_cache:
-            self._files_cache[idx] = self.catalog.list_sensor_files(self._entries[idx])
-        return self._files_cache[idx]
-
-    def properties(self, sensor: int | str = 0) -> dict[str, Any]:
-        """Return LiDAR sensor properties from ``scenario.yaml``."""
-        return dict(self._entries[self._resolve_idx(sensor)].properties)
-
-    def get_path(self, scene_idx: int, sensor: int | str = 0) -> Path:
-        """Return the LiDAR scan file path for ``scene_idx`` without loading points."""
-        files = self._files_for(self._resolve_idx(sensor))
-        if scene_idx < 0 or scene_idx >= len(files):
-            raise IndexError(
-                f"LiDAR scene index {scene_idx} out of range [0, {len(files)})."
-            )
-        return files[scene_idx]
+        super().__init__(catalog, catalog.lidars)
 
     def load(
         self,

@@ -83,7 +83,7 @@ def test_radar_and_ofdm_torch_matches_numpy(
         tdm_mimo=True,
     )
     paths = _random_paths(150, carrier_freq=f0, max_toa=0.4 * waveform.t_chirp, seed=11)
-    tx_ant = Antenna(shape=(2, 1), spacing=0.5)
+    tx_ant = Antenna(shape=(2, 1), spacing=0.5, phase_sign=-1)
     rx_ant = Antenna(shape=(4, 1), spacing=0.5, phase_sign=-1)
 
     ch_np = RadarChannel(tx_ant, rx_ant, waveform, dtype=dtype, device="cpu", backend="numpy")

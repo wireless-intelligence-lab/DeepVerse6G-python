@@ -7,16 +7,19 @@ from typing import Any
 
 import numpy as np
 
-from ..io.catalog import ScenarioCatalog, SensorEntry
+from ..io.catalog import ScenarioCatalog
+from ._base import _BaseSensorLoader
 
 
 def _load_rgb_image(path: Path) -> np.ndarray:
-    """Load an image file as an ``(H, W, C)`` NumPy array using Pillow or matplotlib."""
+    """Load an image file as a ``uint8`` ``(H, W, 3)`` RGB NumPy array using Pillow or matplotlib."""
+    if not path.is_file():
+        raise FileNotFoundError(f"Camera image file not found: {path}")
     try:
         from PIL import Image
 
         with Image.open(path) as img:
-            return np.asarray(img.convert("RGB"))
+            return np.asarray(img.convert("RGB"), dtype=np.uint8)
     except ImportError:
         pass
 
@@ -24,8 +27,14 @@ def _load_rgb_image(path: Path) -> np.ndarray:
         import matplotlib.image as mpimg
 
         arr = np.asarray(mpimg.imread(path))
-        if arr.ndim == 3 and arr.shape[-1] == 4:
+        if arr.ndim == 2:
+            arr = np.repeat(arr[:, :, None], 3, axis=-1)
+        elif arr.ndim == 3 and arr.shape[-1] == 4:
             arr = arr[..., :3]
+        if np.issubdtype(arr.dtype, np.floating):
+            arr = np.clip(np.rint(arr * 255.0), 0.0, 255.0).astype(np.uint8)
+        else:
+            arr = arr.astype(np.uint8, copy=False)
         return arr
     except ImportError as exc:
         raise ImportError(
@@ -35,55 +44,14 @@ def _load_rgb_image(path: Path) -> np.ndarray:
         ) from exc
 
 
-class CameraLoader:
+class CameraLoader(_BaseSensorLoader):
     """Lazy per-scene RGB camera loader backed by ``ScenarioCatalog``."""
 
+    _label = "camera"
+
     def __init__(self, catalog: ScenarioCatalog) -> None:
-        self.catalog = catalog
-        self._entries: list[SensorEntry] = list(catalog.cameras)
-        self._id_to_idx: dict[str, int] = {e.sensor_id: i for i, e in enumerate(self._entries)}
-        self._files_cache: dict[int, list[Path]] = {}
-
-    @property
-    def num_sensors(self) -> int:
-        return len(self._entries)
-
-    @property
-    def sensor_ids(self) -> list[str]:
-        return [e.sensor_id for e in self._entries]
-
-    def _resolve_idx(self, sensor: int | str) -> int:
-        if isinstance(sensor, str):
-            if sensor not in self._id_to_idx:
-                raise KeyError(
-                    f"Unknown camera sensor {sensor!r}. Available: {self.sensor_ids}."
-                )
-            return self._id_to_idx[sensor]
-        idx = int(sensor)
-        if idx < 0 or idx >= self.num_sensors:
-            raise IndexError(
-                f"Camera sensor index {idx} out of range [0, {self.num_sensors})."
-            )
-        return idx
-
-    def _files_for(self, idx: int) -> list[Path]:
-        if idx not in self._files_cache:
-            self._files_cache[idx] = self.catalog.list_sensor_files(self._entries[idx])
-        return self._files_cache[idx]
-
-    def properties(self, sensor: int | str = 0) -> dict[str, Any]:
-        """Return camera intrinsics / extrinsics properties from ``scenario.yaml``."""
-        return dict(self._entries[self._resolve_idx(sensor)].properties)
-
-    def get_path(self, scene_idx: int, sensor: int | str = 0) -> Path:
-        """Return the image file path for ``scene_idx`` without reading pixels into RAM."""
-        files = self._files_for(self._resolve_idx(sensor))
-        if scene_idx < 0 or scene_idx >= len(files):
-            raise IndexError(
-                f"Camera scene index {scene_idx} out of range [0, {len(files)})."
-            )
-        return files[scene_idx]
+        super().__init__(catalog, catalog.cameras)
 
     def load(self, scene_idx: int, sensor: int | str = 0) -> np.ndarray:
-        """Lazily load the RGB image for ``scene_idx`` as an ``(H, W, 3)`` NumPy array."""
+        """Lazily load the RGB image for ``scene_idx`` as a ``uint8`` ``(H, W, 3)`` NumPy array."""
         return _load_rgb_image(self.get_path(scene_idx, sensor=sensor))

@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 import json
 import sys
 from pathlib import Path
-from typing import Sequence
 
 from . import __version__
+from .comm import list_comm_presets
 from .config import load_config, save_config
 from .datasets import open_dataset
 from .io import ScenarioCatalog, build_default_config, pack_scenario
+from .physics.constants import CONFIG_EXTENSIONS, DEFAULT_SHARD_SIZE
 from .radar import get_radar_preset, list_radar_presets
 
 
@@ -21,7 +23,14 @@ def _cmd_info(args: argparse.Namespace) -> int:
         print(f"Error: path not found: {target}", file=sys.stderr)
         return 1
 
-    if target.is_file() and target.suffix.lower() in (".yaml", ".yml", ".json", ".m"):
+    if target.is_file():
+        if target.suffix.lower() not in CONFIG_EXTENSIONS:
+            print(
+                f"Error: unsupported file {target.name!r}. Pass a scenario directory, "
+                f"packed/exported store directory, or config file ({', '.join(CONFIG_EXTENSIONS)}).",
+                file=sys.stderr,
+            )
+            return 1
         cfg = load_config(target)
         print(f"DeepVerse Config: {target}")
         print(f"  Scenario:   {cfg.scenario} (folder={cfg.dataset_folder or 'relative'})")
@@ -60,8 +69,9 @@ def _cmd_info(args: argparse.Namespace) -> int:
             print(f"  RecipeHash: {str(manifest.get('recipe_hash', ''))[:16]}")
         elif st_type == "sharded_paths":
             wp = manifest.get("wireless_params") or {}
-            cf = wp.get("carrier_freq", 0.0)
-            print(f"  Carrier:    {cf/1e9:.3g} GHz | BS: {manifest.get('bs_ids_1based')} | UE: {manifest.get('num_ue')}")
+            cf = wp.get("carrier_freq")
+            cf_str = f"{float(cf)/1e9:.3g} GHz" if cf is not None else "unknown"
+            print(f"  Carrier:    {cf_str} | BS: {manifest.get('bs_ids_1based')} | UE: {manifest.get('num_ue')}")
             print(f"  Links:      {len(manifest.get('links', []))}")
         return 0
 
@@ -93,7 +103,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
     rotation: tuple[float, float, float] | None = (
         tuple(float(x) for x in args.rotation) if args.rotation is not None else None
     )
-    enable_noise: bool | None = None if args.no_noise is None else (not args.no_noise)
+    enable_noise: bool | None = args.enable_noise
 
     if args.interactive:
         presets = list_radar_presets()
@@ -104,7 +114,11 @@ def _cmd_init(args: argparse.Namespace) -> int:
             preset = chosen
         rot_str = input("Radar antenna rotation gamma,beta,alpha deg [Enter for none]: ").strip()
         if rot_str:
-            parts = [float(x.strip()) for x in rot_str.split(",")]
+            try:
+                parts = [float(x.strip()) for x in rot_str.split(",")]
+            except ValueError:
+                print("Error: rotation values must be numeric.", file=sys.stderr)
+                return 2
             if len(parts) != 3:
                 print("Error: rotation must have 3 comma-separated numbers.", file=sys.stderr)
                 return 2
@@ -150,14 +164,14 @@ def _cmd_pack(args: argparse.Namespace) -> int:
 
 
 def _cmd_export(args: argparse.Namespace) -> int:
-    ds = open_dataset(
+    with open_dataset(
         args.source,
         radar=args.radar,
+        comm=args.comm,
         device=args.device,
         dtype=args.dtype,
         quiet=True,
-    )
-    try:
+    ) as ds:
         out_dir = ds.export(
             args.output,
             modalities=args.modalities,
@@ -166,8 +180,6 @@ def _cmd_export(args: argparse.Namespace) -> int:
             resume=not args.overwrite,
             overwrite=args.overwrite,
         )
-    finally:
-        ds.close()
     print(f"Exported modalities {args.modalities} to {out_dir}")
     return 0
 
@@ -181,8 +193,14 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     # info
-    p_info = sub.add_parser("info", help="Inspect a DeepVerse scenario, packed store, or export.")
-    p_info.add_argument("path", help="Path to scenario directory, packed store, or export directory.")
+    p_info = sub.add_parser(
+        "info",
+        help="Inspect a DeepVerse scenario, config file (.yaml/.json/.m), packed store, or export.",
+    )
+    p_info.add_argument(
+        "path",
+        help="Path to scenario directory, config file, packed store, or export directory.",
+    )
     p_info.set_defaults(func=_cmd_info)
 
     # init
@@ -197,7 +215,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Radar antenna Euler rotation in degrees.",
     )
-    p_init.add_argument("--no-noise", action="store_true", default=None, help="Disable thermal AWGN.")
+    p_init.add_argument(
+        "--no-noise",
+        action="store_false",
+        dest="enable_noise",
+        default=None,
+        help="Disable thermal AWGN.",
+    )
     p_init.add_argument("-o", "--output", default=None, help="Output YAML/JSON path (default: <scenario>/param/config.yaml).")
     p_init.add_argument("-i", "--interactive", action="store_true", help="Prompt interactively for settings.")
     p_init.set_defaults(func=_cmd_init)
@@ -206,7 +230,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_pack = sub.add_parser("pack", help="Pack per-scene .mat files into compressed CSR shards.")
     p_pack.add_argument("scenario", help="Path to source scenario directory.")
     p_pack.add_argument("output", help="Destination directory for packed shards.")
-    p_pack.add_argument("--shard-size", type=int, default=500, help="Scenes per shard (default: 500).")
+    p_pack.add_argument(
+        "--shard-size",
+        type=int,
+        default=DEFAULT_SHARD_SIZE,
+        help=f"Scenes per shard (default: {DEFAULT_SHARD_SIZE}).",
+    )
     p_pack.add_argument("--format", choices=["auto", "h5", "npz"], default="auto", help="Shard format.")
     p_pack.add_argument("--workers", type=int, default=4, help="Parallel .mat reader threads.")
     p_pack.add_argument("--overwrite", action="store_true", help="Rebuild existing shards from scratch.")
@@ -223,10 +252,24 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="Modalities to export (e.g. radar range_angle range_doppler comm best_beam).",
     )
-    p_exp.add_argument("--radar", default=None, help="Optional radar hardware preset name.")
+    p_exp.add_argument(
+        "--radar",
+        default=None,
+        help=f"Optional radar hardware preset name ({', '.join(list_radar_presets())}).",
+    )
+    p_exp.add_argument(
+        "--comm",
+        default=None,
+        help=f"Optional comm hardware preset name ({', '.join(list_comm_presets())}).",
+    )
     p_exp.add_argument("--device", default="auto", help="Compute device ('auto', 'cpu', 'cuda').")
     p_exp.add_argument("--dtype", choices=["complex64", "complex128"], default="complex64")
-    p_exp.add_argument("--shard-size", type=int, default=500, help="Scenes per shard (default: 500).")
+    p_exp.add_argument(
+        "--shard-size",
+        type=int,
+        default=DEFAULT_SHARD_SIZE,
+        help=f"Scenes per shard (default: {DEFAULT_SHARD_SIZE}).",
+    )
     p_exp.add_argument("--format", choices=["auto", "h5", "npz"], default="auto", help="Shard format.")
     p_exp.add_argument("--overwrite", action="store_true", help="Rebuild existing export from scratch.")
     p_exp.set_defaults(func=_cmd_export)
@@ -237,7 +280,14 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except KeyboardInterrupt:
+        print("Interrupted.", file=sys.stderr)
+        return 130
+    except (FileNotFoundError, ValueError, KeyError, RuntimeError, ImportError, json.JSONDecodeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

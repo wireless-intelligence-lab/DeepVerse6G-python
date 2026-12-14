@@ -2,27 +2,39 @@
 
 from __future__ import annotations
 
-import copy
-from typing import Any, Callable, Literal
+from collections.abc import Callable
+from typing import Any, Literal
 
-from ..config.schema import AntennaConfig, CommConfig, OFDMConfig, RFImpairmentsConfig
+from ..config.schema import (
+    AntennaConfig,
+    CommConfig,
+    OFDMConfig,
+    RFImpairmentsConfig,
+    deep_merge_dict,
+)
+from ..physics.constants import (
+    DEFAULT_ANTENNA_SPACING_LAMBDA,
+    DEFAULT_CARRIER_FREQ_COMM_HZ,
+    REFERENCE_TX_POWER_DBM,
+)
 
 
 def _preset_deepsense_60ghz_16x4() -> CommConfig:
-    """DeepSense 6G / Terragraph 60 GHz 16x4 UPA phased array with 4-element elevation combining.
+    """DeepSense 6G / Sivers 60 GHz 16x4 UPA phased array with 4-element elevation combining.
 
-    Collapses the 4 vertical elements into 16 azimuth RF ports matching real DeepSense 6G
-    Scenario 31 / DT31 64-beam phased-array measurements.
+    Collapses the 4 vertical elements per column into 16 horizontal RF ports matching real
+    DeepSense 6G Scenario 31 / DT31 64-beam phased-array measurements. Note that this generic
+    preset leaves ``rotation=None``; pass ``rotation=(0.0, 0.0, -48.0)`` for DT31 testbed yaw.
     """
     return CommConfig(
         enable=True,
-        carrier_freq=60e9,
+        carrier_freq=DEFAULT_CARRIER_FREQ_COMM_HZ,
         num_paths=25,
         enable_doppler=True,
         generate_ofdm_channels=True,
         bs_antenna=AntennaConfig(
             shape=(16, 4),
-            spacing=0.5,
+            spacing=DEFAULT_ANTENNA_SPACING_LAMBDA,
             fov=(180.0, 180.0),
             phase_sign=1,
             radiation_pattern="cosine_q",
@@ -40,7 +52,7 @@ def _preset_deepsense_60ghz_16x4() -> CommConfig:
         ),
         impairments=RFImpairmentsConfig(
             enable_noise=False,
-            tx_power_dbm=30.0,
+            tx_power_dbm=REFERENCE_TX_POWER_DBM,
         ),
     )
 
@@ -62,20 +74,11 @@ def list_comm_presets() -> list[str]:
     return list(_COMM_PRESET_FACTORIES.keys())
 
 
-def _deep_merge(base: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:
-    out = copy.deepcopy(base)
-    for k, v in update.items():
-        if isinstance(v, dict) and isinstance(out.get(k), dict):
-            out[k] = _deep_merge(out[k], v)
-        else:
-            out[k] = copy.deepcopy(v)
-    return out
-
-
 def get_comm_preset(
     name: str,
     *,
     rotation: tuple[float, float, float] | None = None,
+    enable_noise: bool | None = None,
     phase_sign: Literal[1, -1] | None = None,
     carrier_freq: float | None = None,
     bs_antenna: dict[str, Any] | None = None,
@@ -98,15 +101,25 @@ def get_comm_preset(
         data["bs_antenna"]["rotation"] = tuple(rotation)
     if phase_sign is not None and isinstance(data.get("bs_antenna"), dict):
         data["bs_antenna"]["phase_sign"] = phase_sign
+    if enable_noise is not None:
+        data["impairments"]["enable_noise"] = bool(enable_noise)
     if bs_antenna:
-        data["bs_antenna"] = _deep_merge(data["bs_antenna"], bs_antenna)
+        # Clear incompatible elevation_combining_weights if shape/positions_lambda changes N_z
+        if "elevation_combining_weights" not in bs_antenna and isinstance(data.get("bs_antenna"), dict):
+            existing_w = data["bs_antenna"].get("elevation_combining_weights")
+            if existing_w is not None:
+                if bs_antenna.get("positions_lambda") is not None:
+                    data["bs_antenna"]["elevation_combining_weights"] = None
+                elif "shape" in bs_antenna and int(bs_antenna["shape"][1]) != len(existing_w):
+                    data["bs_antenna"]["elevation_combining_weights"] = None
+        data["bs_antenna"] = deep_merge_dict(data["bs_antenna"], bs_antenna)
     if ue_antenna:
-        data["ue_antenna"] = _deep_merge(data["ue_antenna"], ue_antenna)
+        data["ue_antenna"] = deep_merge_dict(data["ue_antenna"], ue_antenna)
     if ofdm:
-        data["ofdm"] = _deep_merge(data["ofdm"], ofdm)
+        data["ofdm"] = deep_merge_dict(data["ofdm"], ofdm)
     if impairments:
-        data["impairments"] = _deep_merge(data["impairments"], impairments)
+        data["impairments"] = deep_merge_dict(data["impairments"], impairments)
     if overrides:
-        data = _deep_merge(data, overrides)
+        data = deep_merge_dict(data, overrides)
 
     return CommConfig.model_validate(data)

@@ -16,30 +16,29 @@ Core UX principles:
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator, Sequence
 import copy
 import hashlib
 import json
 import logging
 import os
-import threading
-import warnings
-from collections import OrderedDict
 from pathlib import Path
 from threading import Lock
-from typing import Any, Callable, Iterator, Literal, Sequence
+from typing import Any, Literal
+import warnings
 
 import numpy as np
 
-from ..comm import Codebook, DFTCodebook, MeasuredPatternCodebook, OFDMChannel, get_comm_preset
+from ..comm import Codebook, DFTCodebook, OFDMChannel, get_comm_preset
 from ..config import (
     AntennaConfig,
     CommConfig,
     DeepVerseConfig,
     RadarConfig,
     load_config,
-    resolve_antenna_configs,
     save_config,
 )
+from ..config.schema import deep_merge_dict
 from ..io import (
     MatPathReader,
     ScenarioCatalog,
@@ -47,8 +46,23 @@ from ..io import (
     build_default_config,
     open_path_store,
 )
+from ..io._shard_utils import (
+    ShardFormat,
+    ShardHandleCache,
+    atomic_write_json,
+    has_h5py,
+    optional_tqdm,
+    remove_stale_shards,
+    resolve_shard_format,
+    unique_tmp_path,
+)
 from ..physics import Antenna, BackendName, Paths, resolve_backend_and_device
-from ..physics.backend import require_torch
+from ..physics.backend import DTypeName, require_torch
+from ..physics.constants import (
+    DEFAULT_ANGLE_FFT,
+    DEFAULT_SHARD_SIZE,
+    REFERENCE_TX_POWER_DBM,
+)
 from ..radar import (
     FMCWWaveform,
     RadarChannel,
@@ -70,8 +84,7 @@ from .torch_adapter import (
 logger = logging.getLogger(__name__)
 
 EXPORT_SCHEMA_VERSION = 1
-ExportFormat = Literal["auto", "h5", "npz"]
-DTypeName = Literal["complex64", "complex128"]
+ExportFormat = ShardFormat
 
 _RA_DSP_KEYS = frozenset(
     {
@@ -118,35 +131,6 @@ _SCENE_MODALITIES = (
 )
 
 
-def _has_h5py() -> bool:
-    try:
-        import h5py  # noqa: F401
-
-        return True
-    except ImportError:
-        return False
-
-
-def _unique_tmp_path(target: Path) -> Path:
-    return target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-
-
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    tmp = _unique_tmp_path(path)
-    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
-
-
-def _deep_merge_dict(base: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:
-    out = copy.deepcopy(base)
-    for k, v in update.items():
-        if isinstance(v, dict) and isinstance(out.get(k), dict):
-            out[k] = _deep_merge_dict(out[k], v)
-        else:
-            out[k] = copy.deepcopy(v)
-    return out
-
-
 def _apply_antenna_field(ant_data: Any, field: str, value: Any) -> None:
     if isinstance(ant_data, dict):
         ant_data[field] = value
@@ -154,6 +138,20 @@ def _apply_antenna_field(ant_data: Any, field: str, value: Any) -> None:
         for item in ant_data:
             if isinstance(item, dict):
                 item[field] = value
+
+
+def _infer_ula_spacing_and_sign(ant: Antenna) -> tuple[float, Literal[1, -1]]:
+    """Infer effective horizontal y-spacing and sign for both regular grids and explicit positions."""
+    if ant._is_regular_grid or ant.num_elements < 2:
+        return float(ant.spacing[0]), ant.phase_sign
+    y_coords = ant.positions_lambda[:, 1]
+    dy = np.diff(y_coords)
+    nonzero = dy[np.abs(dy) > 1e-9]
+    if nonzero.size > 0 and np.allclose(nonzero, nonzero[0], rtol=1e-3, atol=1e-6):
+        step = float(nonzero[0])
+        eff_sign: Literal[1, -1] = ant.phase_sign if step >= 0.0 else (-1 if ant.phase_sign == 1 else 1)
+        return abs(step), eff_sign
+    return float(ant.spacing[0]), ant.phase_sign
 
 
 def _json_default(obj: Any) -> Any:
@@ -189,79 +187,90 @@ def _set_nested_dict_value(target: dict[str, Any], dotted_path: str, value: Any)
 class _ExportedShardReader:
     """Lazy reader for pre-exported sharded datasets (``store_type == 'exported_dataset'``)."""
 
-    def __init__(self, export_dir: Path, *, shard_cache_size: int = 2) -> None:
+    def __init__(
+        self,
+        export_dir: Path,
+        *,
+        shard_cache_size: int = 2,
+        allow_partial: bool = False,
+    ) -> None:
         self.export_dir = export_dir.resolve()
         manifest_path = self.export_dir / "manifest.json"
         self.manifest: dict[str, Any] = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if self.manifest.get("schema_version") != EXPORT_SCHEMA_VERSION:
+            raise ValueError(
+                f"Incompatible exported_dataset schema_version "
+                f"{self.manifest.get('schema_version')!r} (expected {EXPORT_SCHEMA_VERSION})."
+            )
         self.format: Literal["h5", "npz"] = self.manifest["format"]
-        if self.format == "h5" and not _has_h5py():
+        if self.format == "h5" and not has_h5py():
             raise ImportError(
                 f"Exported dataset {self.export_dir} uses HDF5 shards; install h5py (`pip install DeepVerse[io]`)."
             )
         self.modalities: list[str] = list(self.manifest["modalities"])
-        self.scene_ids: list[int] = [int(s) for s in self.manifest["scene_ids"]]
         self.recipe_hash: str = str(self.manifest.get("recipe_hash", ""))
         self.config: DeepVerseConfig = DeepVerseConfig.model_validate(self.manifest["config"])
+        self.effective_carrier_freq: float | None = (
+            None
+            if self.manifest.get("effective_carrier_freq") is None
+            else float(self.manifest["effective_carrier_freq"])
+        )
+        self.bs: int = int(self.manifest.get("bs", 0))
+        self.ue: int = int(self.manifest.get("ue", 0))
+        raw_rl = self.manifest.get("radar_link")
+        self.radar_link: tuple[int, int] | None = (
+            (int(raw_rl[0]), int(raw_rl[1])) if raw_rl is not None else None
+        )
+        self.sensor: int | str = self.manifest.get("sensor", 0)
+        self.camera_sensor: int | str | None = self.manifest.get("camera_sensor")
+        self.lidar_sensor: int | str | None = self.manifest.get("lidar_sensor")
+        self.dsp_options: dict[str, Any] = dict(self.manifest.get("dsp_options") or {})
+        self.dtype: DTypeName = self.manifest.get("dtype", "complex64")
 
         self._scene_map: dict[int, tuple[str, int]] = {}
-        for sh in self.manifest["shards"]:
+        present_sids: list[int] = []
+        for sh in self.manifest.get("shards", []):
             fname = sh["filename"]
             for local_i, sid in enumerate(sh["scene_ids"]):
-                self._scene_map[int(sid)] = (fname, local_i)
+                sid_i = int(sid)
+                self._scene_map[sid_i] = (fname, local_i)
+                present_sids.append(sid_i)
+
+        declared_sids = [int(s) for s in self.manifest["scene_ids"]]
+        is_complete = bool(self.manifest.get("complete", True)) and len(self._scene_map) == len(
+            declared_sids
+        )
+        if not is_complete:
+            if not allow_partial:
+                raise RuntimeError(
+                    f"Exported dataset at {self.export_dir} is incomplete "
+                    f"({len(self._scene_map)}/{len(declared_sids)} scenes exported). "
+                    "Re-run `ds.export(..., resume=True)` to finish."
+                )
+            self.scene_ids: list[int] = present_sids
+        else:
+            self.scene_ids = declared_sids
 
         self._cache_size = max(1, int(shard_cache_size))
-        self._cache: OrderedDict[str, Any] = OrderedDict()
-        self._lock = Lock()
-        self._pid: int = os.getpid()
-
-    def _ensure_pid(self) -> None:
-        cur_pid = os.getpid()
-        if cur_pid != self._pid:
-            self._cache = OrderedDict()
-            self._pid = cur_pid
+        self._allow_partial = bool(allow_partial)
+        self._handles = ShardHandleCache(self.format, self._cache_size)
 
     def __getstate__(self) -> dict[str, Any]:
-        return {"export_dir": self.export_dir, "_cache_size": self._cache_size}
+        return {
+            "export_dir": self.export_dir,
+            "_cache_size": self._cache_size,
+            "_allow_partial": self._allow_partial,
+        }
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        self.__init__(state["export_dir"], shard_cache_size=state["_cache_size"])
+        self.__init__(
+            state["export_dir"],
+            shard_cache_size=state["_cache_size"],
+            allow_partial=state.get("_allow_partial", False),
+        )
 
     def close(self) -> None:
-        with self._lock:
-            for handle in self._cache.values():
-                if hasattr(handle, "close"):
-                    try:
-                        handle.close()
-                    except Exception:
-                        pass
-            self._cache.clear()
-
-    def _get_shard_locked(self, filename: str) -> Any:
-        self._ensure_pid()
-        cached = self._cache.get(filename)
-        if cached is not None:
-            self._cache.move_to_end(filename)
-            return cached
-
-        path = self.export_dir / filename
-        if self.format == "h5":
-            import h5py
-
-            handle: Any = h5py.File(path, "r")
-        else:
-            with np.load(path) as data:
-                handle = {k: data[k] for k in data.files}
-
-        self._cache[filename] = handle
-        self._cache.move_to_end(filename)
-        while len(self._cache) > self._cache_size:
-            _, evicted = self._cache.popitem(last=False)
-            if hasattr(evicted, "close"):
-                try:
-                    evicted.close()
-                except Exception:
-                    pass
-        return handle
+        self._handles.close()
 
     def read_item(self, modality: str, scene_id: int) -> Any:
         if modality not in self.modalities:
@@ -270,9 +279,10 @@ class _ExportedShardReader:
                 f"(available: {self.modalities})."
             )
         fname, local_i = self._scene_map[int(scene_id)]
+        shard_path = self.export_dir / fname
         # Hold lock across BOTH shard lookup and slice read (no TOCTOU eviction race!)
-        with self._lock:
-            shard = self._get_shard_locked(fname)
+        with self._handles.lock:
+            shard = self._handles.get_locked(shard_path)
             val = np.asarray(shard[modality][local_i])
         if val.ndim == 0:
             return val.item()
@@ -285,7 +295,7 @@ class ModalityView:
     Supports:
     - ``view[i]`` -> single scene (zero ``tx``/``rx`` boilerplate)
     - ``view[start:stop:step]`` -> list or stacked array over slice
-    - ``view.compute(batch_size=32, max_mem_gb=8.0)`` -> full materialization with RAM guard
+    - ``view.compute(max_mem_gb=8.0)`` -> full materialization with RAM guard
     - ``view.iter_batches(batch_size=32)`` -> bounded-RAM streaming batches
     - ``view.export(out_dir, shard_size=500, ...)`` -> one-line sharded export
     """
@@ -321,17 +331,19 @@ class ModalityView:
             return self._dataset.get_modality_item(self.modality, int(idx), **overrides)
         return self._dataset.get_modality_item(self.modality, int(idx))
 
-    def path(self, idx: int, sensor: int | str = 0) -> Path:
+    def path(self, idx: int, sensor: int | str | None = None) -> Path:
         """Return the raw file path for file-backed sensors (``camera`` or ``lidar``)."""
         cat_idx = self._dataset._catalog_pos_for(idx)
         if self.modality == "camera":
-            if self._dataset._camera is None:
+            if self._dataset._camera is None or self._dataset._camera.num_sensors == 0:
                 raise RuntimeError("No camera sensor discovered in this scenario.")
-            return self._dataset._camera.get_path(cat_idx, sensor=sensor)
+            sel = self._dataset._camera_sensor if sensor is None else sensor
+            return self._dataset._camera.get_path(cat_idx, sensor=sel)
         if self.modality == "lidar":
-            if self._dataset._lidar is None:
+            if self._dataset._lidar is None or self._dataset._lidar.num_sensors == 0:
                 raise RuntimeError("No LiDAR sensor discovered in this scenario.")
-            return self._dataset._lidar.get_path(cat_idx, sensor=sensor)
+            sel = self._dataset._lidar_sensor if sensor is None else sensor
+            return self._dataset._lidar.get_path(cat_idx, sensor=sel)
         raise TypeError(f"path() is only supported for 'camera' and 'lidar', not {self.modality!r}.")
 
     def _materialize_indices(
@@ -343,22 +355,33 @@ class ModalityView:
         if not indices:
             return []
         first = self._dataset.get_modality_item(self.modality, indices[0])
-        if max_mem_gb is not None and isinstance(first, np.ndarray):
-            est_gb = (first.nbytes * len(indices)) / (1024.0 ** 3)
-            if est_gb > max_mem_gb:
-                raise MemoryError(
-                    f"Materializing {len(indices)} scenes of {self.modality!r} requires "
-                    f"~{est_gb:.2f} GB (exceeds max_mem_gb={max_mem_gb:.2f} GB). "
-                    f"Use `ds.{self.modality}.export(...)` or `ds.{self.modality}.iter_batches(...)` instead."
-                )
-        items = [first] + [
-            self._dataset.get_modality_item(self.modality, i) for i in indices[1:]
-        ]
-        if all(isinstance(x, np.ndarray) for x in items):
-            shapes = {x.shape for x in items}
-            if len(shapes) == 1:
-                return np.stack(items, axis=0)
-            return items
+        n = len(indices)
+        if isinstance(first, np.ndarray):
+            if max_mem_gb is not None:
+                est_gb = (first.nbytes * n) / (1024.0 ** 3)
+                if est_gb > max_mem_gb:
+                    raise MemoryError(
+                        f"Materializing {n} scenes of {self.modality!r} requires "
+                        f"~{est_gb:.2f} GB (exceeds max_mem_gb={max_mem_gb:.2f} GB). "
+                        f"Use `ds.{self.modality}.export(...)` or `ds.{self.modality}.iter_batches(...)` instead."
+                    )
+            # Pre-allocate output buffer (avoids 2x peak RAM spike during np.stack)
+            out = np.empty((n, *first.shape), dtype=first.dtype)
+            out[0] = first
+            for pos, i in enumerate(indices[1:], start=1):
+                item = self._dataset.get_modality_item(self.modality, i)
+                if isinstance(item, np.ndarray) and item.shape == first.shape and item.dtype == first.dtype:
+                    out[pos] = item
+                else:
+                    # Ragged shapes or mixed types -> fall back to Python list
+                    items = [out[k].copy() for k in range(pos)]
+                    items.append(item)
+                    for j in indices[pos + 1 :]:
+                        items.append(self._dataset.get_modality_item(self.modality, j))
+                    return items
+            return out
+
+        items = [first] + [self._dataset.get_modality_item(self.modality, i) for i in indices[1:]]
         if all(isinstance(x, (int, float, np.number)) for x in items):
             return np.asarray(items)
         return items
@@ -382,7 +405,7 @@ class ModalityView:
         self,
         out_dir: str | Path,
         *,
-        shard_size: int = 500,
+        shard_size: int = DEFAULT_SHARD_SIZE,
         format: ExportFormat = "auto",
         compression: str | None = "lzf",
         resume: bool = True,
@@ -500,6 +523,8 @@ class Dataset:
         ue: int = 0,
         radar_link: tuple[int, int] | None = None,
         sensor: int | str = 0,
+        camera_sensor: int | str | None = None,
+        lidar_sensor: int | str | None = None,
         codebook: Codebook | None = None,
         dsp_options: dict[str, Any] | None = None,
         device: str = "auto",
@@ -508,6 +533,18 @@ class Dataset:
         cache_dir: str | Path | None = None,
         owns_handles: bool = True,
     ) -> None:
+        if int(bs) < 0:
+            raise ValueError(f"bs must be >= 0, got {bs}.")
+        if int(ue) < 0:
+            raise ValueError(f"ue must be >= 0, got {ue}.")
+        resolved_rl = (
+            (int(bs), int(bs))
+            if radar_link is None
+            else (int(radar_link[0]), int(radar_link[1]))
+        )
+        if resolved_rl[0] < 0 or resolved_rl[1] < 0:
+            raise ValueError(f"radar_link indices must be >= 0, got {resolved_rl}.")
+
         self._config = config.model_copy(deep=True)
         self._scenario_root = scenario_root
         self._catalog = catalog
@@ -525,10 +562,10 @@ class Dataset:
 
         self._bs: int = int(bs)
         self._ue: int = int(ue)
-        self._radar_link: tuple[int, int] = (
-            (self._bs, self._bs) if radar_link is None else (int(radar_link[0]), int(radar_link[1]))
-        )
+        self._radar_link: tuple[int, int] = resolved_rl
         self._sensor: int | str = sensor
+        self._camera_sensor: int | str = sensor if camera_sensor is None else camera_sensor
+        self._lidar_sensor: int | str = sensor if lidar_sensor is None else lidar_sensor
         self._codebook: Codebook | None = codebook
         self._dsp_options: dict[str, Any] = dict(dsp_options or {})
 
@@ -544,6 +581,7 @@ class Dataset:
         )
 
         # Lazily constructed physics channels, default codebook & cached recipe hash
+        self._init_lock = Lock()
         self._radar_channel: RadarChannel | None = None
         self._comm_channel: OFDMChannel | None = None
         self._comm_bs_channel: OFDMChannel | None = None
@@ -553,14 +591,19 @@ class Dataset:
         self._warned_uncacheable: bool = False
 
     def __getstate__(self) -> dict[str, Any]:
-        """Strip non-picklable runtime channels/caches so Windows spawn DataLoader works."""
+        """Strip non-picklable runtime channels/locks/caches so Windows spawn DataLoader works."""
         state = dict(self.__dict__)
+        state.pop("_init_lock", None)
         state["_radar_channel"] = None
         state["_comm_channel"] = None
         state["_comm_bs_channel"] = None
         state["_cached_default_codebook"] = None
         state["_cached_recipe_hash"] = None
         return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._init_lock = Lock()
 
     # ------------------------------------------------------------------
     # Constructors
@@ -577,6 +620,8 @@ class Dataset:
         ue: int = 0,
         radar_link: tuple[int, int] | None = None,
         sensor: int | str = 0,
+        camera_sensor: int | str | None = None,
+        lidar_sensor: int | str | None = None,
         dsp_options: dict[str, Any] | None = None,
         device: str = "auto",
         backend: BackendName = "auto",
@@ -597,11 +642,26 @@ class Dataset:
 
         if isinstance(source, DeepVerseConfig):
             cfg = source.model_copy(deep=True)
-            scenario_root = Path(cfg.dataset_folder) / cfg.scenario
-            catalog = ScenarioCatalog.discover(scenario_root)
-            if catalog.wireless_params is not None:
-                path_store = open_path_store(scenario_root, cache_maxsize=path_cache_maxsize)
-            scene_ids = list(cfg.scenes) if cfg.scenes is not None else list(catalog.scene_ids)
+            scenario_root = (Path(cfg.dataset_folder) / cfg.scenario).resolve()
+            manifest_path = scenario_root / "manifest.json"
+            if manifest_path.is_file():
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if manifest.get("store_type") == "sharded_paths":
+                    path_store = ShardedPathStore(
+                        scenario_root, link_cache_maxsize=path_cache_maxsize
+                    )
+                    scene_ids = (
+                        list(cfg.scenes) if cfg.scenes is not None else list(path_store.scene_ids)
+                    )
+                else:
+                    raise ValueError(
+                        f"DeepVerseConfig points to manifest store_type={manifest.get('store_type')!r}."
+                    )
+            else:
+                catalog = ScenarioCatalog.discover(scenario_root)
+                if catalog.wireless_params is not None:
+                    path_store = MatPathReader(catalog, cache_maxsize=path_cache_maxsize)
+                scene_ids = list(cfg.scenes) if cfg.scenes is not None else list(catalog.scene_ids)
         else:
             src_path = Path(source).resolve()
             if src_path.is_dir():
@@ -614,15 +674,34 @@ class Dataset:
                         cfg = exported_reader.config
                         scene_ids = list(exported_reader.scene_ids)
                         scenario_root = src_path
+                        # Restore persisted export selection & DSP/dtype metadata when caller left defaults
+                        if bs == 0 and exported_reader.bs != 0:
+                            bs = exported_reader.bs
+                        if ue == 0 and exported_reader.ue != 0:
+                            ue = exported_reader.ue
+                        if radar_link is None and exported_reader.radar_link is not None:
+                            radar_link = exported_reader.radar_link
+                        if sensor == 0 and exported_reader.sensor != 0:
+                            sensor = exported_reader.sensor
+                        if camera_sensor is None and exported_reader.camera_sensor is not None:
+                            camera_sensor = exported_reader.camera_sensor
+                        if lidar_sensor is None and exported_reader.lidar_sensor is not None:
+                            lidar_sensor = exported_reader.lidar_sensor
+                        if dsp_options is None and exported_reader.dsp_options:
+                            dsp_options = dict(exported_reader.dsp_options)
+                        dtype = exported_reader.dtype
                     elif st_type == "sharded_paths":
                         path_store = ShardedPathStore(src_path, link_cache_maxsize=path_cache_maxsize)
                         cfg = DeepVerseConfig(
                             dataset_folder=str(src_path.parent),
                             scenario=path_store.scenario_name,
                             basestations=path_store.bs_ids_1based or [1],
-                            scenes=list(path_store.scene_ids),
+                            scenes=None,
                             radar=RadarConfig(enable=True),
-                            comm=CommConfig(enable=path_store.num_ue > 0),
+                            comm=CommConfig(
+                                enable=path_store.num_ue > 0,
+                                enable_doppler=bool(path_store.wireless_params.doppler_available),
+                            ),
                         )
                         scene_ids = list(path_store.scene_ids)
                         scenario_root = src_path
@@ -659,14 +738,38 @@ class Dataset:
             elif src_path.is_file():
                 # Config file (.yaml, .json, .m)
                 cfg = load_config(src_path)
-                candidate_root = Path(cfg.dataset_folder) / cfg.scenario if cfg.dataset_folder else src_path.parent.parent
+                default_root = (
+                    src_path.parent.parent if src_path.parent.name == "param" else src_path.parent
+                )
+                candidate_root = (
+                    Path(cfg.dataset_folder) / cfg.scenario if cfg.dataset_folder else default_root
+                )
                 if not candidate_root.is_dir() and src_path.parent.name == "param":
                     candidate_root = src_path.parent.parent
                 scenario_root = candidate_root.resolve()
-                catalog = ScenarioCatalog.discover(scenario_root)
-                if catalog.wireless_params is not None:
+                manifest_path = scenario_root / "manifest.json"
+                if manifest_path.is_file():
                     path_store = open_path_store(scenario_root, cache_maxsize=path_cache_maxsize)
-                scene_ids = list(cfg.scenes) if cfg.scenes is not None else list(catalog.scene_ids)
+                    if isinstance(path_store, ShardedPathStore):
+                        scene_ids = (
+                            list(cfg.scenes)
+                            if cfg.scenes is not None
+                            else list(path_store.scene_ids)
+                        )
+                    else:
+                        catalog = path_store.catalog
+                        scene_ids = (
+                            list(cfg.scenes)
+                            if cfg.scenes is not None
+                            else list(catalog.scene_ids)
+                        )
+                else:
+                    catalog = ScenarioCatalog.discover(scenario_root)
+                    if catalog.wireless_params is not None:
+                        path_store = MatPathReader(catalog, cache_maxsize=path_cache_maxsize)
+                    scene_ids = (
+                        list(cfg.scenes) if cfg.scenes is not None else list(catalog.scene_ids)
+                    )
             else:
                 raise FileNotFoundError(f"Dataset source not found: {src_path}")
 
@@ -681,18 +784,26 @@ class Dataset:
             ue=ue,
             radar_link=radar_link,
             sensor=sensor,
+            camera_sensor=camera_sensor,
+            lidar_sensor=lidar_sensor,
             codebook=codebook,
             dsp_options=dsp_options,
             device=device,
             backend=backend,
             dtype=dtype,
             cache_dir=cache_dir,
+            owns_handles=True,
         )
 
+        # Preserve handle ownership on the returned Dataset when radar/comm presets are applied in open()
         if radar is not None:
+            ds._owns_handles = False
             ds = ds.with_radar(radar)
+            ds._owns_handles = True
         if comm is not None:
+            ds._owns_handles = False
             ds = ds.with_comm(comm)
+            ds._owns_handles = True
         return ds
 
     # ------------------------------------------------------------------
@@ -724,6 +835,8 @@ class Dataset:
     @property
     def recipe_hash(self) -> str:
         """Cached deterministic SHA-256 hash of scenario + synthesis config + active link + dtype."""
+        if self._exported_reader is not None and self._exported_reader.recipe_hash:
+            return self._exported_reader.recipe_hash
         if self._cached_recipe_hash is not None:
             return self._cached_recipe_hash
 
@@ -732,35 +845,15 @@ class Dataset:
         cfg_dump.pop("scenes", None)
         cfg_dump.pop("dataset_folder", None)
 
-        cb_info: dict[str, Any] | None = None
-        if self._codebook is not None:
-            cb_info = {
-                "cls": type(self._codebook).__name__,
-                "num_antennas": self._codebook.num_antennas,
-                "num_beams": self._codebook.num_beams,
-            }
-            if isinstance(self._codebook, DFTCodebook):
-                cb_info["spacing"] = self._codebook.spacing
-                cb_info["phase_sign"] = self._codebook.phase_sign
-                cb_info["beam_angles_sha256"] = hashlib.sha256(
-                    np.ascontiguousarray(self._codebook.beam_angles_deg, dtype=np.float64).tobytes()
-                ).hexdigest()
-            elif isinstance(self._codebook, MeasuredPatternCodebook):
-                cb_info["spacing"] = self._codebook.spacing
-                cb_info["phase_sign"] = self._codebook.phase_sign
-                cb_info["chamber_offset_deg"] = self._codebook.chamber_offset_deg
-                cb_info["boresight_rotation_deg"] = self._codebook.boresight_rotation_deg
-                h_pat = hashlib.sha256()
-                h_pat.update(np.ascontiguousarray(self._codebook.patterns, dtype=np.float64).tobytes())
-                h_pat.update(np.ascontiguousarray(self._codebook.angles_deg, dtype=np.float64).tobytes())
-                cb_info["patterns_sha256"] = h_pat.hexdigest()
+        cb_info = self._codebook.fingerprint() if self._codebook is not None else None
 
         eff_cf = self._path_store.carrier_freq if self._path_store is not None else None
-        p_norm = (
-            self._path_store.power_normalization_db
-            if isinstance(self._path_store, MatPathReader)
-            else None
-        )
+        if isinstance(self._path_store, MatPathReader):
+            p_norm: float | None = self._path_store.power_normalization_db
+        elif isinstance(self._path_store, ShardedPathStore):
+            p_norm = REFERENCE_TX_POWER_DBM - float(self._path_store.wireless_params.tx_power_dbm)
+        else:
+            p_norm = None
 
         payload = {
             "scenario": self.scenario_name,
@@ -771,6 +864,8 @@ class Dataset:
             "ue": self._ue,
             "radar_link": list(self._radar_link),
             "sensor": self._sensor,
+            "camera_sensor": self._camera_sensor,
+            "lidar_sensor": self._lidar_sensor,
             "dsp_options": self._dsp_options,
             "dtype": self._dtype,
             "codebook": cb_info,
@@ -842,6 +937,13 @@ class Dataset:
             )
         return SceneView(self, pos)
 
+    def _effective_scenario_carrier_freq(self) -> float | None:
+        if self._path_store is not None:
+            return float(self._path_store.carrier_freq)
+        if self._exported_reader is not None and self._exported_reader.effective_carrier_freq is not None:
+            return float(self._exported_reader.effective_carrier_freq)
+        return None
+
     def radar_axes(
         self,
         *,
@@ -851,31 +953,67 @@ class Dataset:
     ) -> dict[str, np.ndarray]:
         """Return physical ``{'range_m', 'velocity_mps', 'angle_deg'}`` axes matching this dataset.
 
-        Automatically binds ``rx_antenna.phase_sign``, ``spacing``, TDM-MIMO ``effective_t_period``,
-        and any configured ``dsp_options`` so plots never suffer sign or velocity mismatches.
+        Works on both live scenarios and pre-exported datasets. Automatically binds
+        ``rx_antenna.phase_sign``, spacing (including explicit ``positions_lambda``),
+        TDM-MIMO ``effective_t_period``, and configured ``dsp_options`` (including
+        ``two_pulse`` MTI chirp reduction).
         """
-        ch = self._get_radar_channel()
+        if self._path_store is not None:
+            ch = self._get_radar_channel()
+            wf = ch.waveform
+            rx_ant = ch.rx_antenna
+        else:
+            rcfg = self._config.radar
+            fallback_cf = self._effective_scenario_carrier_freq()
+            f0 = rcfg.carrier_freq if rcfg.carrier_freq is not None else fallback_cf
+            if f0 is None:
+                raise RuntimeError(
+                    "Cannot determine radar carrier frequency for radar_axes() because "
+                    "radar.carrier_freq is unset and no scenario carrier_freq metadata is available."
+                )
+            tx_ant = Antenna.from_config(
+                self._select_bs_antenna_config(rcfg.tx_antenna, self._radar_link[0])
+            )
+            rx_ant = Antenna.from_config(
+                self._select_bs_antenna_config(rcfg.rx_antenna, self._radar_link[1])
+            )
+            mask = rcfg.fmcw.active_tx_mask
+            n_tx_active = int(sum(mask)) if mask is not None else tx_ant.num_ports
+            wf = FMCWWaveform.from_config(
+                rcfg.fmcw,
+                carrier_freq=f0,
+                n_tx_tdm=n_tx_active if rcfg.fmcw.tdm_mimo else 1,
+            )
+
         nr = n_range_fft if n_range_fft is not None else self._dsp_options.get("n_range_fft")
         nd = n_doppler_fft if n_doppler_fft is not None else self._dsp_options.get("n_doppler_fft")
+        if (
+            nd is None
+            and self._dsp_options.get("mti")
+            and self._dsp_options.get("mti_method") == "two_pulse"
+            and wf.n_chirps >= 2
+        ):
+            nd = wf.n_chirps - 1
         na = int(
             n_angle_fft
             if n_angle_fft is not None
-            else self._dsp_options.get("n_angle_fft", 64)
+            else self._dsp_options.get("n_angle_fft", DEFAULT_ANGLE_FFT)
         )
+        spacing_y, eff_sign = _infer_ula_spacing_and_sign(rx_ant)
         return {
-            "range_m": range_axis_m(ch.waveform, n_range_fft=nr),
-            "velocity_mps": velocity_axis_mps(ch.waveform, n_doppler_fft=nd),
+            "range_m": range_axis_m(wf, n_range_fft=nr),
+            "velocity_mps": velocity_axis_mps(wf, n_doppler_fft=nd),
             "angle_deg": angle_axis_deg(
                 n_angle_fft=na,
-                spacing_lambda=ch.rx_antenna.spacing[0],
-                phase_sign=ch.rx_antenna.phase_sign,
+                spacing_lambda=spacing_y,
+                phase_sign=eff_sign,
             ),
         }
 
     def summary(self) -> str:
         """Return a concise human-readable multi-line summary of this dataset."""
         mode = "exported" if self._exported_reader is not None else "live"
-        cf_hz = self._path_store.carrier_freq if self._path_store is not None else None
+        cf_hz = self._effective_scenario_carrier_freq()
         cf_str = f"{cf_hz/1e9:.3g} GHz" if cf_hz is not None else "n/a"
         r_cf = self._config.radar.carrier_freq or cf_hz
         r_cf_str = f"{r_cf/1e9:.3g} GHz" if r_cf is not None else "n/a"
@@ -884,7 +1022,19 @@ class Dataset:
             avail_mods = list(self._exported_reader.modalities)
         else:
             if self._path_store is not None:
-                avail_mods.extend(["radar", "range_angle", "range_doppler", "comm", "best_beam", "paths", "comm_paths"])
+                avail_mods.extend(
+                    [
+                        "radar",
+                        "range_angle",
+                        "range_doppler",
+                        "comm",
+                        "comm_bs",
+                        "beam_powers",
+                        "best_beam",
+                        "paths",
+                        "comm_paths",
+                    ]
+                )
             if self._camera is not None and self._camera.num_sensors > 0:
                 avail_mods.append(f"camera({self._camera.num_sensors})")
             if self._lidar is not None and self._lidar.num_sensors > 0:
@@ -961,6 +1111,8 @@ class Dataset:
             ue=updates.get("ue", self._ue),
             radar_link=updates.get("radar_link", self._radar_link),
             sensor=updates.get("sensor", self._sensor),
+            camera_sensor=updates.get("camera_sensor", self._camera_sensor),
+            lidar_sensor=updates.get("lidar_sensor", self._lidar_sensor),
             codebook=updates.get("codebook", self._codebook),
             dsp_options=updates.get("dsp_options", self._dsp_options),
             device=updates.get("device", self._device),
@@ -977,6 +1129,8 @@ class Dataset:
         ue: int | None = None,
         radar_link: tuple[int, int] | None = None,
         sensor: int | str | None = None,
+        camera_sensor: int | str | None = None,
+        lidar_sensor: int | str | None = None,
         scenes: Sequence[int] | None = None,
     ) -> Dataset:
         """Return an O(1) lazy view bound to specific BS/UE/sensor/scene indices."""
@@ -986,11 +1140,24 @@ class Dataset:
             if radar_link is not None
             else ((new_bs, new_bs) if bs is not None else self._radar_link)
         )
+        new_sensor = self._sensor if sensor is None else sensor
+        new_cam = (
+            camera_sensor
+            if camera_sensor is not None
+            else (sensor if sensor is not None else self._camera_sensor)
+        )
+        new_lid = (
+            lidar_sensor
+            if lidar_sensor is not None
+            else (sensor if sensor is not None else self._lidar_sensor)
+        )
         return self._clone(
             bs=new_bs,
             ue=self._ue if ue is None else int(ue),
             radar_link=new_radar_link,
-            sensor=self._sensor if sensor is None else sensor,
+            sensor=new_sensor,
+            camera_sensor=new_cam,
+            lidar_sensor=new_lid,
             scene_ids=self._scene_ids if scenes is None else [int(s) for s in scenes],
         )
 
@@ -1027,9 +1194,8 @@ class Dataset:
                 data = self._config.radar.model_dump()
                 data["enable"] = True
                 if isinstance(preset_or_config, dict):
-                    data = _deep_merge_dict(data, preset_or_config)
-            if overrides:
-                data = _deep_merge_dict(data, overrides)
+                    data = deep_merge_dict(data, preset_or_config)
+            # Apply convenience kwargs BEFORE explicit overrides so e.g. rx_antenna.rotation wins
             if rotation is not None:
                 _apply_antenna_field(data.get("tx_antenna"), "rotation", tuple(rotation))
                 _apply_antenna_field(data.get("rx_antenna"), "rotation", tuple(rotation))
@@ -1038,6 +1204,8 @@ class Dataset:
                 _apply_antenna_field(data.get("rx_antenna"), "phase_sign", phase_sign)
             if enable_noise is not None:
                 data["impairments"]["enable_noise"] = bool(enable_noise)
+            if overrides:
+                data = deep_merge_dict(data, overrides)
             radar_cfg = RadarConfig.model_validate(data)
 
         new_cfg = self._config.model_copy(deep=True)
@@ -1047,12 +1215,22 @@ class Dataset:
     def with_comm(
         self,
         config_or_dict: str | CommConfig | dict[str, Any] | None = None,
+        *,
+        rotation: tuple[float, float, float] | None = None,
+        enable_noise: bool | None = None,
+        phase_sign: Literal[1, -1] | None = None,
         **overrides: Any,
     ) -> Dataset:
         """Return a lazy view with an updated comm preset (e.g. ``'DEEPSENSE_60GHZ_16X4'``) or ``CommConfig``."""
         self._require_live("with_comm")
         if isinstance(config_or_dict, str):
-            comm_cfg = get_comm_preset(config_or_dict, **overrides)
+            comm_cfg = get_comm_preset(
+                config_or_dict,
+                rotation=rotation,
+                enable_noise=enable_noise,
+                phase_sign=phase_sign,
+                **overrides,
+            )
         else:
             if isinstance(config_or_dict, CommConfig):
                 data = config_or_dict.model_dump()
@@ -1060,9 +1238,15 @@ class Dataset:
                 data = self._config.comm.model_dump()
                 data["enable"] = True
                 if isinstance(config_or_dict, dict):
-                    data = _deep_merge_dict(data, config_or_dict)
+                    data = deep_merge_dict(data, config_or_dict)
+            if rotation is not None:
+                _apply_antenna_field(data.get("bs_antenna"), "rotation", tuple(rotation))
+            if phase_sign is not None:
+                _apply_antenna_field(data.get("bs_antenna"), "phase_sign", phase_sign)
+            if enable_noise is not None:
+                data["impairments"]["enable_noise"] = bool(enable_noise)
             if overrides:
-                data = _deep_merge_dict(data, overrides)
+                data = deep_merge_dict(data, overrides)
             comm_cfg = CommConfig.model_validate(data)
         new_cfg = self._config.model_copy(deep=True)
         new_cfg.comm = comm_cfg
@@ -1184,7 +1368,14 @@ class Dataset:
         """Map a view-local positional index to the global catalog index for file-backed sensors."""
         p_idx = self._resolve_scene_pos(pos_idx)
         scene_id = self._scene_ids[p_idx]
-        return self._scene_id_to_catalog_idx.get(scene_id, p_idx)
+        if self._scene_id_to_catalog_idx:
+            if scene_id not in self._scene_id_to_catalog_idx:
+                raise KeyError(
+                    f"scene_id {scene_id} is not present in scenario catalog "
+                    f"({self.scenario_name!r})."
+                )
+            return self._scene_id_to_catalog_idx[scene_id]
+        return p_idx
 
     def _select_bs_antenna_config(
         self,
@@ -1248,95 +1439,90 @@ class Dataset:
     def _get_radar_channel(self) -> RadarChannel:
         if self._radar_channel is not None:
             return self._radar_channel
-        store = self._require_path_store()
-        rcfg = self._config.radar
-        tx_ant = Antenna.from_config(
-            self._select_bs_antenna_config(rcfg.tx_antenna, self._radar_link[0])
-        )
-        rx_ant = Antenna.from_config(
-            self._select_bs_antenna_config(rcfg.rx_antenna, self._radar_link[1])
-        )
-        f0 = rcfg.carrier_freq if rcfg.carrier_freq is not None else store.carrier_freq
-        n_tx_tdm = (
-            tx_ant.num_ports
-            if (rcfg.fmcw.tdm_mimo and rcfg.fmcw.active_tx_mask is None)
-            else None
-        )
-        wf = FMCWWaveform.from_config(rcfg.fmcw, carrier_freq=f0, n_tx_tdm=n_tx_tdm)
-        has_imp = (
-            rcfg.impairments.enable_noise
-            or rcfg.impairments.if_hpf_cutoff_hz is not None
-            or rcfg.impairments.adc_bits is not None
-            or rcfg.impairments.lo_phase_noise_std_rad > 0
-            or rcfg.impairments.antenna_gain_dbi != 0
-            or rcfg.impairments.tx_power_dbm != 30.0
-        )
-        self._radar_channel = RadarChannel(
-            tx_antenna=tx_ant,
-            rx_antenna=rx_ant,
-            waveform=wf,
-            impairments=rcfg.impairments if has_imp else None,
-            min_path_power_db_rel=rcfg.min_path_power_db_rel,
-            max_num_paths=rcfg.num_paths,
-            dtype=self._dtype,
-            device=self._device,
-            backend=self._backend,
-        )
-        return self._radar_channel
+        with self._init_lock:
+            if self._radar_channel is not None:
+                return self._radar_channel
+            store = self._require_path_store()
+            rcfg = self._config.radar
+            tx_ant = Antenna.from_config(
+                self._select_bs_antenna_config(rcfg.tx_antenna, self._radar_link[0])
+            )
+            rx_ant = Antenna.from_config(
+                self._select_bs_antenna_config(rcfg.rx_antenna, self._radar_link[1])
+            )
+            self._radar_channel = RadarChannel.from_config(
+                tx_antenna=tx_ant,
+                rx_antenna=rx_ant,
+                radar_cfg=rcfg,
+                carrier_freq=store.carrier_freq,
+                dtype=self._dtype,
+                device=self._device,
+                backend=self._backend,
+            )
+            return self._radar_channel
 
     def _get_comm_channel(self, bs_to_bs: bool = False) -> OFDMChannel:
         if bs_to_bs and self._comm_bs_channel is not None:
             return self._comm_bs_channel
         if not bs_to_bs and self._comm_channel is not None:
             return self._comm_channel
+        with self._init_lock:
+            if bs_to_bs and self._comm_bs_channel is not None:
+                return self._comm_bs_channel
+            if not bs_to_bs and self._comm_channel is not None:
+                return self._comm_channel
 
-        store = self._require_path_store()
-        ccfg = self._config.comm
-        if bs_to_bs:
-            tx_ant = Antenna.from_config(
-                self._select_bs_antenna_config(ccfg.bs_antenna, self._radar_link[0])
-            )
-            rx_ant = Antenna.from_config(
-                self._select_bs_antenna_config(ccfg.bs_antenna, self._radar_link[1])
-            )
-        else:
-            tx_ant = Antenna.from_config(
-                self._select_bs_antenna_config(ccfg.bs_antenna, self._bs)
-            )
-            rx_ant = Antenna.from_config(
-                self._select_ue_antenna_config(ccfg.ue_antenna, self._ue)
-            )
+            store = self._require_path_store()
+            ccfg = self._config.comm
+            if bs_to_bs:
+                tx_ant = Antenna.from_config(
+                    self._select_bs_antenna_config(ccfg.bs_antenna, self._radar_link[0])
+                )
+                rx_ant = Antenna.from_config(
+                    self._select_bs_antenna_config(ccfg.bs_antenna, self._radar_link[1])
+                )
+            else:
+                tx_ant = Antenna.from_config(
+                    self._select_bs_antenna_config(ccfg.bs_antenna, self._bs)
+                )
+                rx_ant = Antenna.from_config(
+                    self._select_ue_antenna_config(ccfg.ue_antenna, self._ue)
+                )
 
-        ch = OFDMChannel.from_config(
-            tx_antenna=tx_ant,
-            rx_antenna=rx_ant,
-            comm_cfg=ccfg,
-            carrier_freq=store.carrier_freq,
-            dtype=self._dtype,
-            device=self._device,
-            backend=self._backend,
-        )
-        if bs_to_bs:
-            self._comm_bs_channel = ch
-        else:
-            self._comm_channel = ch
-        return ch
+            ch = OFDMChannel.from_config(
+                tx_antenna=tx_ant,
+                rx_antenna=rx_ant,
+                comm_cfg=ccfg,
+                carrier_freq=store.carrier_freq,
+                dtype=self._dtype,
+                device=self._device,
+                backend=self._backend,
+            )
+            if bs_to_bs:
+                self._comm_bs_channel = ch
+            else:
+                self._comm_channel = ch
+            return ch
 
     def _get_codebook(self) -> Codebook:
         if self._codebook is not None:
             return self._codebook
         if self._cached_default_codebook is not None:
             return self._cached_default_codebook
-        comm_ch = self._get_comm_channel(bs_to_bs=False)
-        n_ant = comm_ch.tx_antenna.num_ports
-        # Default unitary DFT codebook matching tx_antenna.num_ports (min 1)
-        self._cached_default_codebook = DFTCodebook(
-            num_antennas=n_ant,
-            num_beams=max(1, n_ant),
-            spacing=comm_ch.tx_antenna.spacing[0],
-            phase_sign=comm_ch.tx_antenna.phase_sign,
-        )
-        return self._cached_default_codebook
+        with self._init_lock:
+            if self._cached_default_codebook is not None:
+                return self._cached_default_codebook
+            comm_ch = self._get_comm_channel(bs_to_bs=False)
+            n_ant = comm_ch.tx_antenna.num_ports
+            spacing_y, eff_sign = _infer_ula_spacing_and_sign(comm_ch.tx_antenna)
+            # Default unitary DFT codebook matching tx_antenna.num_ports (min 1)
+            self._cached_default_codebook = DFTCodebook(
+                num_antennas=n_ant,
+                num_beams=max(1, n_ant),
+                spacing=spacing_y,
+                phase_sign=eff_sign,
+            )
+            return self._cached_default_codebook
 
     def _is_stochastic_uncacheable(self, modality: str) -> bool:
         if modality in ("radar", "range_angle", "range_doppler"):
@@ -1362,6 +1548,16 @@ class Dataset:
             return None
         return self._cache_dir / self.recipe_hash[:16] / f"{modality}_s{scene_id}.npy"
 
+    def _try_load_cache(self, cache_path: Path | None) -> tuple[bool, Any]:
+        if cache_path is None or not cache_path.is_file():
+            return False, None
+        try:
+            val = np.load(cache_path)
+            return True, (val.item() if val.ndim == 0 else val)
+        except (EOFError, OSError, ValueError):
+            # Corrupt or partially written cache entry -> recompute cleanly
+            return False, None
+
     def get_modality_item(self, modality: str, pos_idx: int, **overrides: Any) -> Any:
         """Lazily fetch or synthesize one scene of ``modality`` at positional index ``pos_idx``."""
         p_idx = self._resolve_scene_pos(pos_idx)
@@ -1378,18 +1574,27 @@ class Dataset:
 
         # Opt-in SHA-256 config-hash disk cache check
         cache_path = self._disk_cache_path(modality, scene_id)
-        if cache_path is not None and cache_path.is_file():
-            val = np.load(cache_path)
-            return val.item() if val.ndim == 0 else val
+        hit, cached_val = self._try_load_cache(cache_path)
+        if hit:
+            return cached_val
 
         result = self._compute_modality_item(modality, p_idx, scene_id)
 
         if cache_path is not None and isinstance(result, (np.ndarray, int, float, np.number)):
             cache_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = _unique_tmp_path(cache_path)
-            with open(tmp, "wb") as fh:
-                np.save(fh, np.asarray(result))
-            os.replace(tmp, cache_path)
+            tmp = unique_tmp_path(cache_path)
+            try:
+                with open(tmp, "wb") as fh:
+                    np.save(fh, np.asarray(result))
+                os.replace(tmp, cache_path)
+            except PermissionError:
+                # On Windows, another DataLoader worker may concurrently read/write cache_path
+                tmp.unlink(missing_ok=True)
+                if not cache_path.is_file():
+                    raise
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
 
         return result
 
@@ -1407,25 +1612,29 @@ class Dataset:
             rx_rot = ov.pop("rx_rotation", None)
             rot = ov.pop("rotation", None)
             ps = ov.pop("phase_sign", None)
-            tx_ant = {"rotation": tx_rot} if tx_rot is not None else None
-            rx_ant = {"rotation": rx_rot} if rx_rot is not None else None
-            return ds_out.with_radar(
-                rotation=rot,
-                phase_sign=ps,
-                **({"tx_antenna": tx_ant} if tx_ant else {}),
-                **({"rx_antenna": rx_ant} if rx_ant else {}),
-                **ov,
-            )
+            if tx_rot is not None:
+                tx_ant = dict(ov.get("tx_antenna") or {})
+                tx_ant["rotation"] = tx_rot
+                ov["tx_antenna"] = tx_ant
+            if rx_rot is not None:
+                rx_ant = dict(ov.get("rx_antenna") or {})
+                rx_ant["rotation"] = rx_rot
+                ov["rx_antenna"] = rx_ant
+            return ds_out.with_radar(rotation=rot, phase_sign=ps, **ov)
+        if modality in ("comm", "comm_bs", "beam_powers", "best_beam"):
+            rot = ov.pop("rotation", None)
+            ps = ov.pop("phase_sign", None)
+            en = ov.pop("enable_noise", None)
+            return ds_out.with_comm(rotation=rot, phase_sign=ps, enable_noise=en, **ov)
         return ds_out.with_config(**ov)
 
     def _get_base_for_derived(self, base_mod: str, pos_idx: int, scene_id: int) -> Any:
         """Fetch base modality for a derived view without writing raw base arrays to disk cache."""
         if self._exported_reader is not None and base_mod in self._exported_reader.modalities:
             return self._exported_reader.read_item(base_mod, scene_id)
-        cache_path = self._disk_cache_path(base_mod, scene_id)
-        if cache_path is not None and cache_path.is_file():
-            val = np.load(cache_path)
-            return val.item() if val.ndim == 0 else val
+        hit, cached_val = self._try_load_cache(self._disk_cache_path(base_mod, scene_id))
+        if hit:
+            return cached_val
         return self._compute_modality_item(base_mod, pos_idx, scene_id)
 
     def _dsp_range_angle(self, cube: np.ndarray) -> np.ndarray:
@@ -1453,7 +1662,7 @@ class Dataset:
             ch = self._get_radar_channel()
             rng = self._per_scene_rng(self._config.radar.impairments.seed, scene_id, tx, rx)
             warn = not self._warned_freq_mismatch
-            cube = ch.generate(link.paths, rng=rng, warn_freq_mismatch=warn)
+            cube = ch.generate(link.paths, rng=rng, warn_freq_mismatch=warn, store_coeffs=False)
             self._warned_freq_mismatch = True
             return cube
 
@@ -1470,7 +1679,7 @@ class Dataset:
             link = store.load_bs_ue(scene_id, tx_bs=self._bs, ue_idx=self._ue)
             ch = self._get_comm_channel(bs_to_bs=False)
             rng = self._per_scene_rng(self._config.comm.impairments.seed, scene_id, self._bs, self._ue)
-            return ch.generate(link.paths, rng=rng)
+            return ch.generate(link.paths, rng=rng, store_coeffs=False)
 
         if modality == "comm_bs":
             store = self._require_path_store()
@@ -1478,7 +1687,7 @@ class Dataset:
             link = store.load_bs_bs(scene_id, tx_bs=tx, rx_bs=rx)
             ch = self._get_comm_channel(bs_to_bs=True)
             rng = self._per_scene_rng(self._config.comm.impairments.seed, scene_id, tx, rx)
-            return ch.generate(link.paths, rng=rng)
+            return ch.generate(link.paths, rng=rng, store_coeffs=False)
 
         if modality == "beam_powers":
             h = self._get_base_for_derived("comm", pos_idx, scene_id)
@@ -1491,12 +1700,12 @@ class Dataset:
         if modality == "camera":
             if self._camera is None or self._camera.num_sensors == 0:
                 raise RuntimeError("No camera sensor available in this scenario.")
-            return self._camera.load(self._catalog_pos_for(pos_idx), sensor=self._sensor)
+            return self._camera.load(self._catalog_pos_for(pos_idx), sensor=self._camera_sensor)
 
         if modality == "lidar":
             if self._lidar is None or self._lidar.num_sensors == 0:
                 raise RuntimeError("No LiDAR sensor available in this scenario.")
-            return self._lidar.load(self._catalog_pos_for(pos_idx), sensor=self._sensor)
+            return self._lidar.load(self._catalog_pos_for(pos_idx), sensor=self._lidar_sensor)
 
         if modality == "mobility":
             if self._mobility is None or not self._mobility.available:
@@ -1504,8 +1713,7 @@ class Dataset:
             return self._mobility.get_scene(scene_id)
 
         raise ValueError(
-            f"Unknown modality {modality!r}. Supported: 'radar', 'range_angle', 'range_doppler', "
-            "'comm', 'comm_bs', 'beam_powers', 'best_beam', 'paths', 'camera', 'lidar', 'mobility'."
+            f"Unknown modality {modality!r}. Supported: {', '.join(repr(m) for m in _SCENE_MODALITIES)}."
         )
 
     # ------------------------------------------------------------------
@@ -1516,7 +1724,7 @@ class Dataset:
         out_dir: str | Path,
         *,
         modalities: Sequence[str] = ("radar",),
-        shard_size: int = 500,
+        shard_size: int = DEFAULT_SHARD_SIZE,
         format: ExportFormat = "auto",
         compression: str | None = "lzf",
         resume: bool = True,
@@ -1534,7 +1742,14 @@ class Dataset:
         mod_list = list(modalities)
         if not mod_list:
             raise ValueError("modalities must be non-empty.")
+        if len(set(mod_list)) != len(mod_list):
+            raise ValueError(f"Duplicate entries in modalities are not allowed: {mod_list}.")
 
+        unknown_mods = [m for m in mod_list if m not in _SCENE_MODALITIES]
+        if unknown_mods:
+            raise ValueError(
+                f"Unknown modality {unknown_mods}. Supported: {list(_SCENE_MODALITIES)}."
+            )
         bad_mods = [m for m in mod_list if m in _UNEXPORTABLE_MODALITIES]
         if bad_mods:
             raise ValueError(
@@ -1542,20 +1757,12 @@ class Dataset:
                 "Use `deepverse pack` for raw paths, or access lidar/mobility lazily from the scenario."
             )
 
-        resolved_fmt: Literal["h5", "npz"]
-        if format == "auto":
-            resolved_fmt = "h5" if _has_h5py() else "npz"
-        elif format == "h5":
-            if not _has_h5py():
-                raise ImportError("format='h5' requires h5py (`pip install DeepVerse[io]`).")
-            resolved_fmt = "h5"
-        elif format == "npz":
-            resolved_fmt = "npz"
-        else:
-            raise ValueError(f"Unsupported export format {format!r}; expected 'auto', 'h5', or 'npz'.")
+        resolved_fmt = resolve_shard_format(format)
 
         out_path = Path(out_dir).resolve()
         out_path.mkdir(parents=True, exist_ok=True)
+        if overwrite:
+            remove_stale_shards(out_path)
         manifest_path = out_path / "manifest.json"
         r_hash = self.recipe_hash
 
@@ -1567,9 +1774,10 @@ class Dataset:
                 or existing.get("modalities") != mod_list
                 or existing.get("format") != resolved_fmt
                 or existing.get("shard_size") != shard_size
+                or existing.get("scene_ids") != self._scene_ids
             ):
                 raise ValueError(
-                    f"Existing export in {out_path} has a different recipe/modalities/format. "
+                    f"Existing export in {out_path} has a different recipe/modalities/format/scene_ids. "
                     "Pass overwrite=True to replace it."
                 )
             for sh in existing.get("shards", []):
@@ -1585,6 +1793,15 @@ class Dataset:
             "modalities": mod_list,
             "scene_ids": self._scene_ids,
             "shard_size": shard_size,
+            "effective_carrier_freq": self._effective_scenario_carrier_freq(),
+            "bs": self._bs,
+            "ue": self._ue,
+            "radar_link": list(self._radar_link),
+            "sensor": self._sensor,
+            "camera_sensor": self._camera_sensor,
+            "lidar_sensor": self._lidar_sensor,
+            "dsp_options": self._dsp_options,
+            "dtype": self._dtype,
             "config": self._config.model_dump(mode="json"),
         }
 
@@ -1594,110 +1811,138 @@ class Dataset:
 
         shard_entries: list[dict[str, Any]] = []
         n_total = len(self._scene_ids)
-        pbar: Any = None
-        if progress:
-            try:
-                from tqdm import tqdm
+        pbar = (
+            optional_tqdm(n_total, f"Exporting {self.scenario_name} ({','.join(mod_list)})")
+            if progress
+            else None
+        )
 
-                pbar = tqdm(
-                    total=n_total,
-                    desc=f"Exporting {self.scenario_name} ({','.join(mod_list)})",
-                    unit="scene",
+        def _compute_scene_mods(pos_i: int, sid: int) -> dict[str, Any]:
+            radar_cube: np.ndarray | None = None
+            comm_h: np.ndarray | None = None
+            beam_p: np.ndarray | None = None
+
+            if need_radar_base and self._exported_reader is None:
+                radar_cube = (
+                    self.get_modality_item("radar", pos_i)
+                    if "radar" in mod_set
+                    else self._get_base_for_derived("radar", pos_i, sid)
                 )
-            except ImportError:
-                pbar = None
+            if need_comm_base and self._exported_reader is None:
+                comm_h = (
+                    self.get_modality_item("comm", pos_i)
+                    if "comm" in mod_set
+                    else self._get_base_for_derived("comm", pos_i, sid)
+                )
+
+            out_vals: dict[str, Any] = {}
+            for mod in mod_list:
+                if self._exported_reader is not None and mod in self._exported_reader.modalities:
+                    val = self._exported_reader.read_item(mod, sid)
+                elif mod == "radar" and radar_cube is not None:
+                    val = radar_cube
+                elif mod == "range_angle" and radar_cube is not None:
+                    val = self._dsp_range_angle(radar_cube)
+                elif mod == "range_doppler" and radar_cube is not None:
+                    val = self._dsp_range_doppler(radar_cube)
+                elif mod == "comm" and comm_h is not None:
+                    val = comm_h
+                elif mod == "beam_powers" and comm_h is not None:
+                    if beam_p is None:
+                        beam_p = self._get_codebook().beam_powers(comm_h)
+                    val = beam_p
+                elif mod == "best_beam" and comm_h is not None:
+                    if beam_p is None:
+                        beam_p = self._get_codebook().beam_powers(comm_h)
+                    val = Codebook.best_beam_from_powers(beam_p)
+                else:
+                    val = self.get_modality_item(mod, pos_i)
+                out_vals[mod] = val
+            return out_vals
 
         try:
             for shard_idx, start in enumerate(range(0, n_total, shard_size)):
                 end = min(start + shard_size, n_total)
                 shard_scene_ids = self._scene_ids[start:end]
+                shard_len = len(shard_scene_ids)
                 fname = f"shard_{shard_idx:04d}.{resolved_fmt}"
                 shard_file = out_path / fname
 
                 if fname in completed and completed[fname]["scene_ids"] == shard_scene_ids:
                     shard_entries.append(completed[fname])
                     if pbar is not None:
-                        pbar.update(len(shard_scene_ids))
+                        pbar.update(shard_len)
                     continue
 
-                # DAG-deduplicated per-scene synthesis: compute radar/comm at most ONCE per scene!
-                per_mod_items: dict[str, list[Any]] = {m: [] for m in mod_list}
-                for pos_i in range(start, end):
-                    sid = self._scene_ids[pos_i]
-                    radar_cube: np.ndarray | None = None
-                    comm_h: np.ndarray | None = None
-                    beam_p: np.ndarray | None = None
+                tmp_file = unique_tmp_path(shard_file)
+                try:
+                    if resolved_fmt == "h5":
+                        import h5py
 
-                    if need_radar_base and self._exported_reader is None:
-                        radar_cube = (
-                            self.get_modality_item("radar", pos_i)
-                            if "radar" in mod_set
-                            else self._get_base_for_derived("radar", pos_i, sid)
-                        )
-                    if need_comm_base and self._exported_reader is None:
-                        comm_h = (
-                            self.get_modality_item("comm", pos_i)
-                            if "comm" in mod_set
-                            else self._get_base_for_derived("comm", pos_i, sid)
-                        )
-
-                    for mod in mod_list:
-                        if self._exported_reader is not None and mod in self._exported_reader.modalities:
-                            val = self._exported_reader.read_item(mod, sid)
-                        elif mod == "radar" and radar_cube is not None:
-                            val = radar_cube
-                        elif mod == "range_angle" and radar_cube is not None:
-                            val = self._dsp_range_angle(radar_cube)
-                        elif mod == "range_doppler" and radar_cube is not None:
-                            val = self._dsp_range_doppler(radar_cube)
-                        elif mod == "comm" and comm_h is not None:
-                            val = comm_h
-                        elif mod == "beam_powers" and comm_h is not None:
-                            if beam_p is None:
-                                beam_p = self._get_codebook().beam_powers(comm_h)
-                            val = beam_p
-                        elif mod == "best_beam" and comm_h is not None:
-                            if beam_p is None:
-                                beam_p = self._get_codebook().beam_powers(comm_h)
-                            val = int(np.argmax(beam_p))
-                        else:
-                            val = self.get_modality_item(mod, pos_i)
-                        per_mod_items[mod].append(val)
-                    if pbar is not None:
-                        pbar.update(1)
-
-                arrays: dict[str, np.ndarray] = {
-                    mod: np.stack([np.asarray(x) for x in per_mod_items[mod]], axis=0)
-                    for mod in mod_list
-                }
-
-                tmp_file = _unique_tmp_path(shard_file)
-                if resolved_fmt == "h5":
-                    import h5py
-
-                    with h5py.File(tmp_file, "w") as h5f:
-                        for mod, arr in arrays.items():
-                            use_comp = compression if arr.size >= 64 else None
-                            chunks = (1, *arr.shape[1:]) if (use_comp is not None and arr.ndim >= 2) else None
-                            h5f.create_dataset(mod, data=arr, compression=use_comp, chunks=chunks)
-                else:
-                    with open(tmp_file, "wb") as fh:
-                        np.savez_compressed(fh, **arrays)
-                os.replace(tmp_file, shard_file)
+                        # Stream row-by-row directly into pre-allocated HDF5 datasets -> O(1) RAM!
+                        with h5py.File(tmp_file, "w") as h5f:
+                            dsets: dict[str, Any] = {}
+                            for local_i, pos_i in enumerate(range(start, end)):
+                                scene_vals = _compute_scene_mods(pos_i, self._scene_ids[pos_i])
+                                for mod, raw_val in scene_vals.items():
+                                    arr_val = np.asarray(raw_val)
+                                    if local_i == 0:
+                                        full_shape = (shard_len, *arr_val.shape)
+                                        total_elems = shard_len * max(1, arr_val.size)
+                                        use_comp = compression if total_elems >= 64 else None
+                                        chunks = (
+                                            (1, *arr_val.shape)
+                                            if (use_comp is not None and arr_val.ndim >= 1)
+                                            else None
+                                        )
+                                        dsets[mod] = h5f.create_dataset(
+                                            mod,
+                                            shape=full_shape,
+                                            dtype=arr_val.dtype,
+                                            compression=use_comp,
+                                            chunks=chunks,
+                                        )
+                                    dsets[mod][local_i] = arr_val
+                                if pbar is not None:
+                                    pbar.update(1)
+                    else:
+                        # Pre-allocate fixed-shape arrays for NPZ (no 2x list + np.stack RAM spike)
+                        arrays: dict[str, np.ndarray] = {}
+                        for local_i, pos_i in enumerate(range(start, end)):
+                            scene_vals = _compute_scene_mods(pos_i, self._scene_ids[pos_i])
+                            for mod, raw_val in scene_vals.items():
+                                arr_val = np.asarray(raw_val)
+                                if local_i == 0:
+                                    arrays[mod] = np.empty(
+                                        (shard_len, *arr_val.shape), dtype=arr_val.dtype
+                                    )
+                                arrays[mod][local_i] = arr_val
+                            if pbar is not None:
+                                pbar.update(1)
+                        with open(tmp_file, "wb") as fh:
+                            np.savez_compressed(fh, **arrays)
+                    os.replace(tmp_file, shard_file)
+                except BaseException:
+                    tmp_file.unlink(missing_ok=True)
+                    raise
 
                 shard_entries.append(
                     {
                         "filename": fname,
                         "scene_ids": shard_scene_ids,
-                        "num_scenes": len(shard_scene_ids),
+                        "num_scenes": shard_len,
                     }
                 )
-                _atomic_write_json(manifest_path, {**manifest_base, "shards": shard_entries})
+                atomic_write_json(
+                    manifest_path, {**manifest_base, "complete": False, "shards": shard_entries}
+                )
         finally:
             if pbar is not None:
                 pbar.close()
 
-        _atomic_write_json(manifest_path, {**manifest_base, "shards": shard_entries})
+        atomic_write_json(
+            manifest_path, {**manifest_base, "complete": True, "shards": shard_entries}
+        )
         return out_path
 
     # ------------------------------------------------------------------
@@ -1737,6 +1982,7 @@ class Dataset:
         require_contiguous: bool = True,
         max_scene_step: int = 1,
         transform: Callable[[dict[str, Any]], Any] | None = None,
+        cache_size: int | None = None,
     ) -> WindowedDataset:
         """Create a lazy, gap-aware sequence window dataset for temporal ML models."""
         return WindowedDataset(
@@ -1749,6 +1995,7 @@ class Dataset:
             require_contiguous=require_contiguous,
             max_scene_step=max_scene_step,
             transform=transform,
+            cache_size=cache_size,
         )
 
     def to_torch(
@@ -1771,11 +2018,23 @@ class Dataset:
         drop_last: bool = False,
         collate_fn: Callable[[list[Any]], Any] | None = None,
         transform: Callable[[dict[str, Any]], Any] | None = None,
+        use_cuda_in_workers: bool = False,
         **dataloader_kwargs: Any,
     ) -> Any:
         """Return a ready-to-iterate ``torch.utils.data.DataLoader`` over selected modalities."""
         torch = require_torch()
-        torch_ds = self.to_torch(modalities=modalities, transform=transform)
+        source: Dataset = self
+        if num_workers > 0 and not use_cuda_in_workers and self._device.startswith("cuda"):
+            warnings.warn(
+                "DataLoader(num_workers > 0) with a CUDA Dataset automatically switches worker "
+                "synthesis to device='cpu' to avoid CUDA fork crashes and multi-context VRAM overhead. "
+                "Export shards once with ds.export() for fast multi-worker GPU training, or pass "
+                "use_cuda_in_workers=True to override.",
+                UserWarning,
+                stacklevel=2,
+            )
+            source = self._clone(device="cpu", backend="numpy")
+        torch_ds = source.to_torch(modalities=modalities, transform=transform)
         return torch.utils.data.DataLoader(
             torch_ds,
             batch_size=batch_size,
@@ -1790,7 +2049,41 @@ class Dataset:
 
 def open_dataset(
     source: str | Path | DeepVerseConfig,
-    **kwargs: Any,
+    *,
+    radar: str | RadarConfig | dict[str, Any] | None = None,
+    comm: str | CommConfig | dict[str, Any] | None = None,
+    codebook: Codebook | None = None,
+    bs: int = 0,
+    ue: int = 0,
+    radar_link: tuple[int, int] | None = None,
+    sensor: int | str = 0,
+    camera_sensor: int | str | None = None,
+    lidar_sensor: int | str | None = None,
+    dsp_options: dict[str, Any] | None = None,
+    device: str = "auto",
+    backend: BackendName = "auto",
+    dtype: DTypeName = "complex64",
+    cache_dir: str | Path | None = None,
+    path_cache_maxsize: int = 0,
+    quiet: bool = False,
 ) -> Dataset:
     """Convenience entry point ``dv.open(...)`` for opening any DeepVerse scenario or export."""
-    return Dataset.open(source, **kwargs)
+    return Dataset.open(
+        source,
+        radar=radar,
+        comm=comm,
+        codebook=codebook,
+        bs=bs,
+        ue=ue,
+        radar_link=radar_link,
+        sensor=sensor,
+        camera_sensor=camera_sensor,
+        lidar_sensor=lidar_sensor,
+        dsp_options=dsp_options,
+        device=device,
+        backend=backend,
+        dtype=dtype,
+        cache_dir=cache_dir,
+        path_cache_maxsize=path_cache_maxsize,
+        quiet=quiet,
+    )

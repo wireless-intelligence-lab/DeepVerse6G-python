@@ -24,6 +24,8 @@ from ..config.schema import (
     RadarConfig,
     SensorConfig,
 )
+from ..physics.constants import CONFIG_EXTENSIONS
+from ._shard_utils import atomic_write_json
 
 _SCENE_DIR_RE = re.compile(r"^scene_(\d+)$")
 _BS_BS_FILE_RE = re.compile(r"^BS(\d+)_BS\.mat$")
@@ -138,22 +140,40 @@ class ScenarioCatalog:
 
     def bs_ue_mat_path(self, scene_id: int, tx_bs_0based: int, ue_idx: int) -> tuple[Path, int]:
         """Resolve ``(mat_path, ue_start)`` for a given ``(scene_id, tx_bs_0based, ue_idx)``."""
+        if ue_idx < 0:
+            raise IndexError(f"ue_idx must be >= 0, got {ue_idx}.")
         scene_path = self.scene_dir(scene_id)
         spans = self.ue_file_spans.get(tx_bs_0based, [])
-        for span in spans:
-            if span.ue_start <= ue_idx <= span.ue_end:
+        for i, span in enumerate(spans):
+            # When adjacent chunked spans touch (e.g. 0-100 and 100-200), upper bound is exclusive
+            next_start = spans[i + 1].ue_start if i + 1 < len(spans) else None
+            in_span = (
+                span.ue_start <= ue_idx < next_start
+                if (next_start is not None and next_start <= span.ue_end)
+                else (span.ue_start <= ue_idx <= span.ue_end)
+            )
+            if in_span:
                 cand = scene_path / span.filename
                 if cand.is_file():
                     return cand, span.ue_start
         # Dynamic CARLA scenes may have varying UE counts per scene -> scan this scene dir once
         if scene_path.is_dir():
+            found: list[tuple[int, int, Path]] = []
             with os.scandir(scene_path) as it:
                 for entry in it:
                     m = _BS_UE_FILE_RE.match(entry.name)
                     if m and int(m.group(1)) - 1 == tx_bs_0based:
-                        start, end = int(m.group(2)), int(m.group(3))
-                        if start <= ue_idx <= end:
-                            return Path(entry.path), start
+                        found.append((int(m.group(2)), int(m.group(3)), Path(entry.path)))
+            found.sort(key=lambda item: item[0])
+            for i, (start, end, fpath) in enumerate(found):
+                next_start = found[i + 1][0] if i + 1 < len(found) else None
+                in_span = (
+                    start <= ue_idx < next_start
+                    if (next_start is not None and next_start <= end)
+                    else (start <= ue_idx <= end)
+                )
+                if in_span:
+                    return fpath, start
         raise FileNotFoundError(
             f"No BS{tx_bs_0based + 1}_UE_*.mat file covering ue_idx={ue_idx} "
             f"in scene_{scene_id} ({scene_path})."
@@ -184,8 +204,8 @@ class ScenarioCatalog:
         detected_cfg: str | None = None
         param_dir = root / "param"
         for base_dir in (param_dir, root):
-            for candidate in ("config.yaml", "config.yml", "config.json", "config.m"):
-                cand_path = base_dir / candidate
+            for ext in CONFIG_EXTENSIONS:
+                cand_path = base_dir / f"config{ext}"
                 if cand_path.is_file():
                     detected_cfg = str(cand_path.relative_to(root).as_posix())
                     break
@@ -307,6 +327,12 @@ class ScenarioCatalog:
                 return direct
             return cur
 
+        def _safe_rel_posix(path_obj: Path, fallback: str) -> str:
+            try:
+                return path_obj.resolve().relative_to(root).as_posix()
+            except ValueError:
+                return fallback
+
         if scenario_yaml is not None:
             sc_meta = yaml.safe_load(scenario_yaml.read_text(encoding="utf-8")) or {}
             for mod in sc_meta.get("modalities", []):
@@ -315,7 +341,7 @@ class ScenarioCatalog:
                 mod_abs = _resolve_case_insensitive(root, mod_rel)
                 if "object" in mod_name.lower():
                     if mod_abs.is_file():
-                        mobility_file = mod_abs.relative_to(root).as_posix()
+                        mobility_file = _safe_rel_posix(mod_abs, str(mod_abs))
                     continue
 
                 for sensor in mod.get("sensors", []):
@@ -326,7 +352,7 @@ class ScenarioCatalog:
                         with os.scandir(s_dir) as it:
                             n_files = sum(1 for e in it if e.is_file())
                     rel_dir = (
-                        s_dir.relative_to(root).as_posix()
+                        _safe_rel_posix(s_dir, str(s_dir))
                         if s_dir.exists()
                         else (Path(mod_rel) / sid).as_posix()
                     )
@@ -341,6 +367,12 @@ class ScenarioCatalog:
                         cameras.append(entry)
                     elif mod_name.lower() == "lidar":
                         lidars.append(entry)
+
+        # Sensor-only scenarios without wireless/: infer 0-based scene_ids from sensor frame count
+        if not scene_ids and (cameras or lidars):
+            max_frames = max((e.num_files for e in (*cameras, *lidars)), default=0)
+            if max_frames > 0:
+                scene_ids = list(range(max_frames))
 
         return cls(
             scenario_root=root,
@@ -374,10 +406,10 @@ class ScenarioCatalog:
         }
 
     def save_json(self, path: str | Path | None = None) -> Path:
-        """Persist catalog index to JSON (defaults to ``<scenario_root>/param/catalog.json``)."""
+        """Atomically persist catalog index to JSON (defaults to ``<scenario_root>/param/catalog.json``)."""
         out = Path(path) if path is not None else (self.scenario_root / "param" / "catalog.json")
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
+        atomic_write_json(out, self.to_dict())
         return out
 
     @classmethod

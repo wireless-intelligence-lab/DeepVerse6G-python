@@ -8,7 +8,33 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
+import math
+
 BackendName = Literal["auto", "numpy", "torch"]
+DTypeName = Literal["complex64", "complex128"]
+
+
+def torch_dtypes(dtype: DTypeName) -> tuple[Any, Any]:
+    """Return ``(complex_dtype, real_dtype)`` PyTorch dtypes for ``dtype``."""
+    torch = require_torch()
+    if dtype == "complex64":
+        return torch.complex64, torch.float32
+    if dtype == "complex128":
+        return torch.complex128, torch.float64
+    raise ValueError(f"Unsupported complex dtype {dtype!r}; expected 'complex64' or 'complex128'.")
+
+
+def cycles_to_wrapped_phase_torch(cycles: Any, real_dtype: Any) -> Any:
+    """Convert float64 phase cycles to radians wrapped to ``[0, 2*pi)`` before float32 cast.
+
+    Preserves full carrier-frequency phase precision (~1e-7 rad) even when ``cycles``
+    reaches ``10^6..10^9`` at 60-77 GHz and output precision is ``float32``/``complex64``.
+    """
+    torch = require_torch()
+    two_pi = 2.0 * math.pi
+    if real_dtype == torch.float32:
+        return (two_pi * (cycles - torch.floor(cycles))).to(torch.float32)
+    return two_pi * cycles
 
 
 def is_torch_available() -> bool:

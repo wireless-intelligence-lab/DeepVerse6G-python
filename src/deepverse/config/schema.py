@@ -6,9 +6,17 @@ All physical quantities use explicit SI units unless suffixed otherwise
 
 from __future__ import annotations
 
-from typing import Literal
+import copy
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from ..physics.constants import (
+    DEFAULT_ANTENNA_SPACING_LAMBDA,
+    DEFAULT_NOISE_FIGURE_DB,
+    REFERENCE_TEMP_K,
+    REFERENCE_TX_POWER_DBM,
+)
 
 RadiationPatternType = Literal[
     "isotropic",
@@ -29,7 +37,7 @@ class AntennaConfig(BaseModel):
         description="Array dimensions (N_y, N_z) = (horizontal, vertical) elements.",
     )
     spacing: float | tuple[float, float] = Field(
-        default=0.5,
+        default=DEFAULT_ANTENNA_SPACING_LAMBDA,
         description="Element spacing in wavelengths (scalar or (dy, dz)).",
     )
     positions_lambda: list[tuple[float, float, float]] | None = Field(
@@ -142,12 +150,12 @@ class RFImpairmentsConfig(BaseModel):
         description="Inject complex AWGN thermal noise in the raw IQ / frequency domain.",
     )
     noise_figure_db: float = Field(
-        default=10.0,
+        default=DEFAULT_NOISE_FIGURE_DB,
         ge=0.0,
         description="Receiver noise figure in dB (e.g., ~12 dB for TI AWR2243).",
     )
     tx_power_dbm: float = Field(
-        default=30.0,
+        default=REFERENCE_TX_POWER_DBM,
         description=(
             "Transmitter output power in dBm used to scale 1 W-normalized ray-tracing channels "
             "to physical Watts (default 30.0 dBm = 1 W unit gain; e.g. 12.0 dBm for TI AWR2243)."
@@ -158,7 +166,7 @@ class RFImpairmentsConfig(BaseModel):
         description="Combined Tx+Rx element gain offset in dBi.",
     )
     temperature_k: float = Field(
-        default=290.0,
+        default=REFERENCE_TEMP_K,
         gt=0.0,
         description="Reference thermal noise temperature T_0 in Kelvin.",
     )
@@ -200,8 +208,21 @@ class RFImpairmentsConfig(BaseModel):
     )
     seed: int | None = Field(
         default=None,
-        description="Optional RNG seed for reproducible noise/impairment draws.",
+        ge=0,
+        description="Optional non-negative RNG seed for reproducible noise/impairment draws.",
     )
+
+    @property
+    def is_active(self) -> bool:
+        """Return True if any impairment or non-unity gain/power scaling is enabled."""
+        return bool(
+            self.enable_noise
+            or self.if_hpf_cutoff_hz is not None
+            or self.adc_bits is not None
+            or self.lo_phase_noise_std_rad > 0.0
+            or self.antenna_gain_dbi != 0.0
+            or self.tx_power_dbm != REFERENCE_TX_POWER_DBM
+        )
 
 
 class OFDMConfig(BaseModel):
@@ -323,15 +344,25 @@ class FMCWConfig(BaseModel):
         return self.n_samples_per_chirp / self.fs
 
     @property
-    def effective_t_period(self) -> float:
-        """Chirp repetition interval in seconds (T_period if set, else adc_start_time + T_chirp)."""
+    def chirp_period(self) -> float:
+        """Single-chirp repetition interval in seconds (``t_period`` if set, else ``adc_start_time + t_chirp``)."""
         min_ramp = self.adc_start_time + self.t_chirp
         return self.t_period if self.t_period is not None else min_ramp
 
     @property
+    def effective_t_period(self) -> float:
+        """Effective slow-time repetition interval per Tx in seconds.
+
+        When ``tdm_mimo=True`` and ``active_tx_mask`` is set, equals
+        ``chirp_period * sum(active_tx_mask)`` (matching ``FMCWWaveform.effective_t_period``).
+        """
+        n_tx = sum(1 for flag in self.active_tx_mask if flag) if (self.tdm_mimo and self.active_tx_mask) else 1
+        return self.chirp_period * n_tx
+
+    @property
     def t_pause(self) -> float:
         """Idle/reset time between consecutive chirps in seconds."""
-        return max(0.0, self.effective_t_period - (self.adc_start_time + self.t_chirp))
+        return max(0.0, self.chirp_period - (self.adc_start_time + self.t_chirp))
 
     @property
     def bandwidth_hz(self) -> float:
@@ -463,3 +494,14 @@ def resolve_antenna_configs(
     raise TypeError(
         f"Expected AntennaConfig or list[AntennaConfig], got {type(ant_cfg).__name__}."
     )
+
+
+def deep_merge_dict(base: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:
+    """Recursively merge ``update`` into a deep copy of ``base`` without mutating inputs."""
+    out = copy.deepcopy(base)
+    for k, v in update.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = deep_merge_dict(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out

@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from typing import TYPE_CHECKING, Any, Callable, Sequence
+from collections.abc import Callable, Sequence
+import math
+from threading import Lock
+from typing import TYPE_CHECKING, Any
+import warnings
 
 import numpy as np
 
@@ -11,6 +15,26 @@ from ..physics.backend import require_torch
 
 if TYPE_CHECKING:
     from .core import Dataset
+
+
+def _validate_ratios(ratios: tuple[float, ...]) -> None:
+    if len(ratios) < 2 or any((not math.isfinite(r)) or r <= 0 for r in ratios):
+        raise ValueError(f"ratios must contain >= 2 positive finite weights, got {ratios}.")
+
+
+def _stack_or_list(frames: list[Any]) -> Any:
+    if not frames:
+        return frames
+    first = frames[0]
+    if isinstance(first, np.ndarray) and all(
+        isinstance(x, np.ndarray) and x.shape == first.shape for x in frames
+    ):
+        return np.stack(frames, axis=0)
+    if isinstance(first, (int, float, np.number, bool, np.bool_)) and all(
+        isinstance(x, (int, float, np.number, bool, np.bool_)) for x in frames
+    ):
+        return np.asarray(frames)
+    return frames
 
 
 def compute_leak_free_splits(
@@ -28,8 +52,7 @@ def compute_leak_free_splits(
         raise ValueError(f"n_samples must be >= 0, got {n_samples}.")
     if gap < 0:
         raise ValueError(f"gap must be >= 0, got {gap}.")
-    if len(ratios) < 2 or any(r <= 0 for r in ratios):
-        raise ValueError(f"ratios must contain >= 2 positive weights, got {ratios}.")
+    _validate_ratios(ratios)
 
     total_gap = gap * (len(ratios) - 1)
     usable = n_samples - total_gap
@@ -76,8 +99,9 @@ def compute_episode_splits(
     and assigns whole episodes to splits in order without breaking an episode across splits.
     """
     n = len(scene_ids)
-    if len(ratios) < 2 or any(r <= 0 for r in ratios):
-        raise ValueError(f"ratios must contain >= 2 positive weights, got {ratios}.")
+    _validate_ratios(ratios)
+    if int(max_scene_step) < 1:
+        raise ValueError(f"max_scene_step must be >= 1, got {max_scene_step}.")
     if n == 0:
         raise ValueError("Cannot split an empty dataset.")
 
@@ -133,6 +157,8 @@ class WindowedDataset:
             raise ValueError(f"horizon must be >= 0, got {horizon}.")
         if stride < 1:
             raise ValueError(f"stride must be >= 1, got {stride}.")
+        if int(max_scene_step) < 1:
+            raise ValueError(f"max_scene_step must be >= 1, got {max_scene_step}.")
 
         self.dataset = dataset
         self.history = int(history)
@@ -147,6 +173,7 @@ class WindowedDataset:
             max(16, 4 * self.history) if cache_size is None else max(0, int(cache_size))
         )
         self._frame_cache: OrderedDict[tuple[str, int], Any] = OrderedDict()
+        self._cache_lock = Lock()
 
         span = self.history - 1 + self.horizon
         scene_ids = dataset.scene_ids
@@ -169,21 +196,29 @@ class WindowedDataset:
     def __getstate__(self) -> dict[str, Any]:
         state = dict(self.__dict__)
         state["_frame_cache"] = OrderedDict()
+        state.pop("_cache_lock", None)
         return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._frame_cache = OrderedDict()
+        self._cache_lock = Lock()
 
     def _get_cached_frame(self, mod: str, pos_idx: int) -> Any:
         if self._cache_size <= 0:
             return self.dataset.get_modality_item(mod, pos_idx)
         key = (mod, pos_idx)
-        cached = self._frame_cache.get(key)
-        if cached is not None:
-            self._frame_cache.move_to_end(key)
-            return cached
+        with self._cache_lock:
+            cached = self._frame_cache.get(key)
+            if cached is not None:
+                self._frame_cache.move_to_end(key)
+                return cached
         val = self.dataset.get_modality_item(mod, pos_idx)
-        self._frame_cache[key] = val
-        self._frame_cache.move_to_end(key)
-        while len(self._frame_cache) > self._cache_size:
-            self._frame_cache.popitem(last=False)
+        with self._cache_lock:
+            self._frame_cache[key] = val
+            self._frame_cache.move_to_end(key)
+            while len(self._frame_cache) > self._cache_size:
+                self._frame_cache.popitem(last=False)
         return val
 
     def __len__(self) -> int:
@@ -209,10 +244,12 @@ class WindowedDataset:
         sample: dict[str, Any] = {}
         for mod in self.inputs:
             frames = [self._get_cached_frame(mod, i) for i in hist_indices]
-            sample[mod] = np.stack(frames, axis=0)
+            sample[mod] = _stack_or_list(frames)
         for mod in self.targets:
             key = mod if mod not in sample else f"target_{mod}"
-            sample[key] = self._get_cached_frame(mod, target_idx)
+            t_val = self._get_cached_frame(mod, target_idx)
+            # Copy cached arrays so in-place user transforms never corrupt _frame_cache
+            sample[key] = t_val.copy() if isinstance(t_val, np.ndarray) else t_val
 
         sample["scene_ids"] = np.array(
             [self.dataset.scene_ids[i] for i in hist_indices], dtype=np.int64
@@ -241,11 +278,40 @@ class WindowedDataset:
         drop_last: bool = False,
         collate_fn: Callable[[list[Any]], Any] | None = None,
         transform: Callable[[dict[str, Any]], Any] | None = None,
+        use_cuda_in_workers: bool = False,
         **dataloader_kwargs: Any,
     ) -> Any:
-        """Return a ready-to-iterate ``torch.utils.data.DataLoader`` over sequence windows."""
+        """Return a ready-to-iterate ``torch.utils.data.DataLoader`` over sequence windows.
+
+        When ``num_workers > 0`` and the underlying dataset targets CUDA, worker synthesis is
+        automatically switched to CPU (preventing Linux ``fork`` CUDA crashes and multi-context
+        VRAM blowup on Windows ``spawn``) unless ``use_cuda_in_workers=True``.
+        """
         torch = require_torch()
-        torch_ds = self.to_torch(transform=transform)
+        source: WindowedDataset = self
+        if num_workers > 0 and not use_cuda_in_workers and self.dataset.device.startswith("cuda"):
+            warnings.warn(
+                "DataLoader(num_workers > 0) with a CUDA Dataset automatically switches worker "
+                "synthesis to device='cpu' to avoid CUDA fork crashes and multi-context VRAM overhead. "
+                "Export shards once with ds.export() for fast multi-worker GPU training, or pass "
+                "use_cuda_in_workers=True to override.",
+                UserWarning,
+                stacklevel=2,
+            )
+            cpu_ds = self.dataset._clone(device="cpu", backend="numpy")
+            source = WindowedDataset(
+                cpu_ds,
+                history=self.history,
+                horizon=self.horizon,
+                stride=self.stride,
+                inputs=self.inputs,
+                targets=self.targets,
+                require_contiguous=self.require_contiguous,
+                max_scene_step=self.max_scene_step,
+                transform=self.transform,
+                cache_size=self._cache_size,
+            )
+        torch_ds = source.to_torch(transform=transform)
         return torch.utils.data.DataLoader(
             torch_ds,
             batch_size=batch_size,

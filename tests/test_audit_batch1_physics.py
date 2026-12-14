@@ -128,14 +128,13 @@ def test_ofdm_thermal_noise_uses_subcarrier_bw_and_scalar_cpe_lo() -> None:
     assert np.allclose(phase_diffs, phase_diffs[0], atol=1e-12)
     assert abs(phase_diffs[0]) > 1e-4
 
-    # IF HPF is a time-domain filter and must be rejected on frequency-domain OFDM
+    # IF HPF is a time-domain filter and must be rejected fail-fast on frequency-domain OFDM
     imp_hpf = RFImpairmentsConfig(enable_noise=False, if_hpf_cutoff_hz=1e5)
-    ofdm_bad = OFDMChannel(
-        Antenna((1, 1)), Antenna((1, 1)), carrier_freq=60e9, bandwidth_hz=bw_hz,
-        total_subcarriers=64, selected_subcarriers=[0, 1], impairments=imp_hpf,
-    )
     with pytest.raises(ValueError, match="if_hpf_cutoff_hz"):
-        ofdm_bad.generate(p)
+        OFDMChannel(
+            Antenna((1, 1)), Antenna((1, 1)), carrier_freq=60e9, bandwidth_hz=bw_hz,
+            total_subcarriers=64, selected_subcarriers=[0, 1], impairments=imp_hpf,
+        )
 
 
 def test_ofdm_from_config_forwards_centered_subcarriers_and_antenna_gain() -> None:

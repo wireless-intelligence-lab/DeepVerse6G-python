@@ -9,13 +9,25 @@ SPEED_OF_LIGHT: float = 299_792_458.0  # m/s
 BOLTZMANN_K: float = 1.380649e-23  # J/K
 REFERENCE_TEMP_K: float = 290.0  # K (IEEE standard noise temperature T_0)
 
+# Canonical RF, DSP, and I/O defaults (single source of truth across DeepVerse)
+REFERENCE_TX_POWER_DBM: float = 30.0  # 1 W = 30 dBm reference transmit power
+DEFAULT_NOISE_FIGURE_DB: float = 10.0  # dB
+DEFAULT_DB_FLOOR: float = 1e-30  # Linear power floor for dB/dBm conversion
+DEFAULT_MIN_PATH_POWER_DB_REL: float = -60.0  # Relative path pruning floor (dB)
+DEFAULT_CARRIER_FREQ_COMM_HZ: float = 60e9  # 60 GHz default mmWave comm carrier
+DEFAULT_CARRIER_FREQ_RADAR_HZ: float = 77e9  # 77 GHz default automotive radar carrier
+DEFAULT_ANTENNA_SPACING_LAMBDA: float = 0.5  # Half-wavelength spacing
+DEFAULT_ANGLE_FFT: int = 64  # Default zero-padded Angle FFT length
+DEFAULT_SHARD_SIZE: int = 500  # Default scenes per HDF5/NPZ shard
+CONFIG_EXTENSIONS: tuple[str, ...] = (".yaml", ".yml", ".json", ".m")
+
 
 def db_to_linear(db: float | np.ndarray) -> float | np.ndarray:
     """Convert a power ratio from decibels (dB) to linear scale."""
     return 10.0 ** (np.asarray(db, dtype=np.float64) / 10.0) if isinstance(db, np.ndarray) else 10.0 ** (db / 10.0)
 
 
-def linear_to_db(val: float | np.ndarray, floor: float = 1e-30) -> float | np.ndarray:
+def linear_to_db(val: float | np.ndarray, floor: float = DEFAULT_DB_FLOOR) -> float | np.ndarray:
     """Convert a non-negative linear power ratio to decibels (dB)."""
     if isinstance(val, np.ndarray):
         return 10.0 * np.log10(np.maximum(val, floor))
@@ -25,15 +37,15 @@ def linear_to_db(val: float | np.ndarray, floor: float = 1e-30) -> float | np.nd
 def dbm_to_watts(dbm: float | np.ndarray) -> float | np.ndarray:
     """Convert power from dBm to linear Watts."""
     if isinstance(dbm, np.ndarray):
-        return 10.0 ** ((np.asarray(dbm, dtype=np.float64) - 30.0) / 10.0)
-    return 10.0 ** ((dbm - 30.0) / 10.0)
+        return 10.0 ** ((np.asarray(dbm, dtype=np.float64) - REFERENCE_TX_POWER_DBM) / 10.0)
+    return 10.0 ** ((dbm - REFERENCE_TX_POWER_DBM) / 10.0)
 
 
-def watts_to_dbm(watts: float | np.ndarray, floor: float = 1e-30) -> float | np.ndarray:
+def watts_to_dbm(watts: float | np.ndarray, floor: float = DEFAULT_DB_FLOOR) -> float | np.ndarray:
     """Convert power from linear Watts to dBm."""
     if isinstance(watts, np.ndarray):
-        return 10.0 * np.log10(np.maximum(watts, floor)) + 30.0
-    return float(10.0 * np.log10(max(watts, floor)) + 30.0)
+        return 10.0 * np.log10(np.maximum(watts, floor)) + REFERENCE_TX_POWER_DBM
+    return float(10.0 * np.log10(max(watts, floor)) + REFERENCE_TX_POWER_DBM)
 
 
 def thermal_noise_power_w(

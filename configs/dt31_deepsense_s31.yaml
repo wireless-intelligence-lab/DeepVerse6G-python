@@ -8,19 +8,23 @@
 #   - 60 GHz Sivers Phased Array (with MeasuredPatternCodebook, chamber_offset_deg=4.0):
 #       Beam index r = 0.94, Top-1 = 30.1%, Top-3 = 71.1%, Top-5 = 86.6%, MABE = 1.90 beams
 #   - 77 GHz TI AWR2243 1x4 SIMO FMCW Radar:
-#       Range r = 0.99, Doppler r = 0.99 (exact 1.000 slope), Azimuth |R| = 0.95 (0-bin bias),
+#       Range r = 0.993, Doppler r = 0.986 (exact 1.000 slope), Azimuth |R| = 0.962 (0-bin bias),
 #       RA/RD SNR = 24.4 / 19.2 dB (real hardware: 20.7 / 22.0 dB)
 #
 # Usage with DeepSense 6G Scenario 31 chamber-measured 64-beam patterns:
+#   import numpy as np
+#   import deepverse as dv
+#
 #   cb = dv.MeasuredPatternCodebook.from_mat_dir(
 #       "deepsense/codebook/codebook_beams",
 #       num_antennas=16,
 #       pattern_key="beam_pattern",
-#       angles_deg=np.linspace(-90.0, 90.0, 211),
+#       angles_deg=np.linspace(-90.0, 90.0, 211),  # Maps 0..180 deg chamber sweep to [-90, +90] LCS
 #       chamber_offset_deg=4.0,  # Anechoic chamber zero-angle offset (separate from yaw below)
 #   )
 #   cb.patterns[:, 0] = cb.patterns[:, 1]  # Fix unstable first chamber sample
-#   ds = dv.open("scenarios/DT31", device="auto").with_codebook(cb)
+#   with dv.open("scenarios/DT31", codebook=cb, device="auto") as ds:
+#       ra, beam = ds.range_angle[100], ds.best_beam[100]
 # =============================================================================
 
 dataset_folder: "scenarios"

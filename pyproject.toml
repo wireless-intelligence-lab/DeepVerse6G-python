@@ -52,8 +52,12 @@ dev = [
     "pytest-cov>=4.1",
     "ruff>=0.4",
 ]
+docs = [
+    "sphinx>=7.0",
+    "furo>=2024.1",
+]
 all = [
-    "DeepVerse[gpu,io,vis,dev]",
+    "DeepVerse[gpu,io,vis]",
 ]
 
 [project.scripts]

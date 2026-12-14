@@ -13,7 +13,7 @@ release = "1.0.0b0"
 
 extensions = [
     "sphinx.ext.autodoc",
-    "sphinx.ext.autosummary",
+    "sphinx.ext.mathjax",
     "sphinx.ext.napoleon",
     "sphinx.ext.viewcode",
 ]
@@ -21,8 +21,13 @@ extensions = [
 templates_path = []
 exclude_patterns = ["_build", "Thumbs.db", ".DS_Store"]
 
-autosummary_generate = True
+autosummary_generate = False
 autodoc_member_order = "bysource"
+autodoc_default_options = {
+    "exclude-members": (
+        "model_config,model_fields,model_computed_fields,model_extra,model_fields_set"
+    ),
+}
 napoleon_numpy_docstring = True
 napoleon_google_docstring = False
 

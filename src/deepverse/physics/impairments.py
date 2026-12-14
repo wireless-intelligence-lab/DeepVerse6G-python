@@ -10,18 +10,26 @@ Fixes legacy 0.x Bug #6:
 from __future__ import annotations
 
 from functools import lru_cache
+import math
 from typing import Any, Literal
 
 import numpy as np
 from scipy import signal as sp_signal
 
 from ..config.schema import RFImpairmentsConfig
-from .constants import REFERENCE_TEMP_K, db_to_linear, dbm_to_watts, thermal_noise_power_w
+from .constants import (
+    DEFAULT_NOISE_FIGURE_DB,
+    REFERENCE_TEMP_K,
+    REFERENCE_TX_POWER_DBM,
+    db_to_linear,
+    dbm_to_watts,
+    thermal_noise_power_w,
+)
 
 
 def compute_thermal_noise_sigma(
     bandwidth_hz: float,
-    noise_figure_db: float = 10.0,
+    noise_figure_db: float = DEFAULT_NOISE_FIGURE_DB,
     temperature_k: float = REFERENCE_TEMP_K,
 ) -> float:
     """Compute complex IQ noise standard deviation ``sigma_n = sqrt(k_B * T_0 * B_IF * F)``.
@@ -34,7 +42,7 @@ def compute_thermal_noise_sigma(
         noise_figure_db=noise_figure_db,
         temperature_k=temperature_k,
     )
-    return float(np.sqrt(noise_power))
+    return math.sqrt(noise_power)
 
 
 def generate_complex_awgn(
@@ -46,13 +54,18 @@ def generate_complex_awgn(
     """Draw complex circularly symmetric AWGN ``n ~ CN(0, sigma^2)`` with ``E[|n|^2] = sigma^2``."""
     if sigma < 0.0:
         raise ValueError(f"Noise std sigma must be >= 0, got {sigma}.")
-    if sigma == 0.0:
-        return np.zeros(shape, dtype=dtype)
+    out_dtype = np.dtype(dtype)
+    if sigma == 0.0 or 0 in shape:
+        return np.zeros(shape, dtype=out_dtype)
     gen = np.random.default_rng() if rng is None else rng
-    scale = sigma / np.sqrt(2.0)
-    real = gen.normal(0.0, scale, size=shape)
-    imag = gen.normal(0.0, scale, size=shape)
-    return (real + 1j * imag).astype(dtype, copy=False)
+    real_dtype = np.float32 if out_dtype == np.complex64 else np.float64
+    scale = real_dtype(sigma / math.sqrt(2.0))
+    real = gen.standard_normal(size=shape, dtype=real_dtype) * scale
+    imag = gen.standard_normal(size=shape, dtype=real_dtype) * scale
+    out = np.empty(shape, dtype=out_dtype)
+    out.real = real
+    out.imag = imag
+    return out
 
 
 def add_awgn(
@@ -61,7 +74,7 @@ def add_awgn(
     sigma_iq: float | None = None,
     target_snr_db: float | None = None,
     bandwidth_hz: float | None = None,
-    noise_figure_db: float = 10.0,
+    noise_figure_db: float = DEFAULT_NOISE_FIGURE_DB,
     temperature_k: float = REFERENCE_TEMP_K,
     rng: np.random.Generator | None = None,
 ) -> tuple[np.ndarray, float]:
@@ -76,12 +89,17 @@ def add_awgn(
     if sigma_iq is not None:
         sigma = float(sigma_iq)
     elif target_snr_db is not None:
-        sig_power = float(np.mean(np.abs(arr) ** 2))
-        if sig_power <= 0.0:
+        if arr.size == 0:
             sigma = 0.0
         else:
-            snr_lin = float(db_to_linear(target_snr_db))
-            sigma = float(np.sqrt(sig_power / snr_lin))
+            r64 = np.real(arr).astype(np.float64, copy=False)
+            i64 = np.imag(arr).astype(np.float64, copy=False)
+            sig_power = float(np.mean(r64 * r64 + i64 * i64))
+            if not math.isfinite(sig_power) or sig_power <= 0.0:
+                sigma = 0.0
+            else:
+                snr_lin = float(db_to_linear(target_snr_db))
+                sigma = math.sqrt(sig_power / snr_lin)
     elif bandwidth_hz is not None:
         sigma = compute_thermal_noise_sigma(
             bandwidth_hz=bandwidth_hz,
@@ -118,7 +136,8 @@ def apply_if_highpass_filter(
     ----------
     init_state : {"steady", "zero"}
         - ``"steady"`` (default): initializes filter state with ``sosfilt_zi`` scaled by
-          the first sample so DC offsets do not produce artificial startup ringing.
+          the per-chirp fast-time DC mean so constant DC offsets cancel identically
+          without injecting a step transient on passband targets or thermal AWGN.
         - ``"zero"``: zero initial filter state.
     """
     arr = np.asarray(iq)
@@ -145,10 +164,10 @@ def apply_if_highpass_filter(
 
         r_in = np.real(arr)
         i_in = np.imag(arr)
-        r0 = np.take(r_in, [0], axis=ax)[None, ...]
-        i0 = np.take(i_in, [0], axis=ax)[None, ...]
-        real_f, _ = sp_signal.sosfilt(sos, r_in, axis=ax, zi=zi_b * r0)
-        imag_f, _ = sp_signal.sosfilt(sos, i_in, axis=ax, zi=zi_b * i0)
+        r_dc = np.mean(r_in, axis=ax, keepdims=True)[None, ...]
+        i_dc = np.mean(i_in, axis=ax, keepdims=True)[None, ...]
+        real_f, _ = sp_signal.sosfilt(sos, r_in, axis=ax, zi=zi_b * r_dc)
+        imag_f, _ = sp_signal.sosfilt(sos, i_in, axis=ax, zi=zi_b * i_dc)
     else:
         raise ValueError(f"Unknown init_state {init_state!r}; expected 'steady' or 'zero'.")
 
@@ -170,8 +189,8 @@ def apply_lo_phase_noise(
     phases = gen.normal(0.0, std_rad, size=n_steps)
     expand_shape = [1] * iq.ndim
     expand_shape[axis] = n_steps
-    factor = np.exp(1j * phases).reshape(expand_shape)
-    return (iq * factor).astype(iq.dtype, copy=False)
+    factor = np.exp(1j * phases).astype(iq.dtype, copy=False).reshape(expand_shape)
+    return iq * factor
 
 
 def apply_adc_quantization(
@@ -220,17 +239,18 @@ def apply_rf_impairments(
     """
     gen = np.random.default_rng(config.seed) if rng is None else rng
     out = np.asarray(iq).copy()
+    orig_dtype = out.dtype
 
-    if config.tx_power_dbm != 30.0:
-        out = out * np.sqrt(float(dbm_to_watts(config.tx_power_dbm)))
+    if config.tx_power_dbm != REFERENCE_TX_POWER_DBM:
+        out *= math.sqrt(float(dbm_to_watts(config.tx_power_dbm)))
 
     if config.antenna_gain_dbi != 0.0:
-        out = out * np.sqrt(float(db_to_linear(config.antenna_gain_dbi)))
+        out *= math.sqrt(float(db_to_linear(config.antenna_gain_dbi)))
 
     if config.lo_phase_noise_std_rad > 0.0:
         if slow_time_axis is None:
             phase = float(gen.normal(0.0, config.lo_phase_noise_std_rad))
-            out = (out * np.exp(1j * phase)).astype(out.dtype, copy=False)
+            out *= orig_dtype.type(complex(math.cos(phase), math.sin(phase)))
         elif out.ndim >= 2:
             out = apply_lo_phase_noise(
                 out, config.lo_phase_noise_std_rad, axis=slow_time_axis, rng=gen
@@ -260,7 +280,7 @@ def apply_rf_impairments(
     if config.adc_bits is not None:
         out = apply_adc_quantization(out, n_bits=config.adc_bits)
 
-    return out
+    return out.astype(orig_dtype, copy=False)
 
 
 def apply_rf_impairments_torch(
@@ -295,13 +315,13 @@ def apply_rf_impairments_torch(
         torch_gen = torch.Generator(device=dev)
         torch_gen.manual_seed(int(config.seed))
 
-    if config.tx_power_dbm != 30.0:
-        out.mul_(float(np.sqrt(dbm_to_watts(config.tx_power_dbm))))
+    if config.tx_power_dbm != REFERENCE_TX_POWER_DBM:
+        out.mul_(math.sqrt(float(dbm_to_watts(config.tx_power_dbm))))
 
     if config.antenna_gain_dbi != 0.0:
-        out.mul_(float(np.sqrt(db_to_linear(config.antenna_gain_dbi))))
+        out.mul_(math.sqrt(float(db_to_linear(config.antenna_gain_dbi))))
 
-    if config.lo_phase_noise_std_rad > 0.0:
+    if config.lo_phase_noise_std_rad > 0.0 and out.numel() > 0:
         if slow_time_axis is None:
             phase = torch.empty((1,), dtype=real_dtype, device=dev).normal_(
                 0.0, float(config.lo_phase_noise_std_rad), generator=torch_gen
@@ -319,25 +339,39 @@ def apply_rf_impairments_torch(
             factor = torch.polar(torch.ones_like(phases), phases).view(expand_shape)
             out.mul_(factor)
 
-    if config.enable_noise:
+    if config.enable_noise and out.numel() > 0:
         if config.sigma_iq is not None:
-            sigma = float(config.sigma_iq)
+            sigma_scalar: float | None = float(config.sigma_iq)
+            scale_t = None
         elif config.target_snr_db is not None:
-            sig_power = float(torch.mean(out.real * out.real + out.imag * out.imag).item())
-            if sig_power <= 0.0:
-                sigma = 0.0
-            else:
-                sigma = float(np.sqrt(sig_power / float(db_to_linear(config.target_snr_db))))
+            # Compute power in float64 on-device (no CPU sync stall, no fp32 underflow)
+            r64 = out.real.to(torch.float64)
+            i64 = out.imag.to(torch.float64)
+            sig_power = torch.mean(r64 * r64 + i64 * i64)
+            snr_lin = float(db_to_linear(config.target_snr_db))
+            valid = torch.isfinite(sig_power) & (sig_power > 0.0)
+            safe_pow = torch.where(valid, sig_power, torch.zeros_like(sig_power))
+            scale_t = torch.sqrt(safe_pow / (2.0 * snr_lin)).to(real_dtype)
+            sigma_scalar = None
         else:
             bw = config.if_bandwidth_hz if config.if_bandwidth_hz is not None else fs_hz
-            sigma = compute_thermal_noise_sigma(
+            sigma_scalar = compute_thermal_noise_sigma(
                 bandwidth_hz=bw,
                 noise_figure_db=config.noise_figure_db,
                 temperature_k=config.temperature_k,
             )
+            scale_t = None
 
-        if sigma > 0.0:
-            scale = sigma / float(np.sqrt(2.0))
+        if scale_t is not None:
+            nr = torch.empty(out.shape, dtype=real_dtype, device=dev).normal_(
+                0.0, 1.0, generator=torch_gen
+            ) * scale_t
+            ni = torch.empty(out.shape, dtype=real_dtype, device=dev).normal_(
+                0.0, 1.0, generator=torch_gen
+            ) * scale_t
+            out.add_(torch.complex(nr, ni))
+        elif sigma_scalar is not None and sigma_scalar > 0.0:
+            scale = sigma_scalar / math.sqrt(2.0)
             nr = torch.empty(out.shape, dtype=real_dtype, device=dev).normal_(
                 0.0, scale, generator=torch_gen
             )
@@ -359,12 +393,20 @@ def apply_rf_impairments_torch(
     if config.adc_bits is not None and out.numel() > 0:
         r_abs = torch.max(torch.abs(out.real))
         i_abs = torch.max(torch.abs(out.imag))
-        max_amp = float(torch.maximum(r_abs, i_abs).item())
-        if max_amp > 0.0:
-            levels = float((2 ** (int(config.adc_bits) - 1)) - 1)
-            step = max_amp / levels
-            qr = torch.round(torch.clamp(out.real, -max_amp, max_amp) / step) * step
-            qi = torch.round(torch.clamp(out.imag, -max_amp, max_amp) / step) * step
-            out = torch.complex(qr, qi)
+        max_amp = torch.maximum(r_abs, i_abs)
+        levels = float((2 ** (int(config.adc_bits) - 1)) - 1)
+        pos = max_amp > 0.0
+        safe_step = torch.where(pos, max_amp / levels, torch.ones_like(max_amp))
+        qr = torch.where(
+            pos,
+            torch.round(torch.clamp(out.real, -max_amp, max_amp) / safe_step) * safe_step,
+            out.real,
+        )
+        qi = torch.where(
+            pos,
+            torch.round(torch.clamp(out.imag, -max_amp, max_amp) / safe_step) * safe_step,
+            out.imag,
+        )
+        out = torch.complex(qr, qi)
 
     return out

@@ -159,7 +159,7 @@ def test_legacy_matlab_config_hardening() -> None:
     assert parsed["radar"]["FMCW"]["active_tx_mask"] == [True, False, False]
 
     with pytest.warns(UserWarning, match="Ignoring unknown legacy config key"):
-        cfg = load_config(parsed)
+        cfg = load_config(parsed, strict=False)
     assert cfg.sensors.camera_ids == [1]
     assert cfg.comm.ofdm.selected_subcarriers == [0]
     assert cfg.comm.bs_antenna.shape == (16, 4)

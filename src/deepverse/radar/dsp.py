@@ -11,17 +11,19 @@ and 2D ``(N_samples, N_chirps)`` arrays.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from functools import lru_cache
-from typing import Literal, Sequence
+from typing import Literal
 
 import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 from scipy import stats as sp_stats
-from scipy.ndimage import uniform_filter
 
+from ..physics.constants import DEFAULT_ANGLE_FFT, DEFAULT_ANTENNA_SPACING_LAMBDA, linear_to_db
 from .fmcw import FMCWWaveform
 
 WindowName = Literal["hann", "hamming", "blackman", "rect"] | None
-OutputScale = Literal["power", "magnitude", "db", "complex"]
+PowerOutputScale = Literal["power", "magnitude", "db"]
 MTIMethod = Literal["mean_sub", "two_pulse"]
 
 
@@ -93,7 +95,7 @@ def _to_virtual_cube(
 
 def _format_power_output(
     power: np.ndarray,
-    output: Literal["power", "magnitude", "db"],
+    output: PowerOutputScale,
     db_floor: float = 1e-20,
 ) -> np.ndarray:
     if output == "power":
@@ -101,7 +103,7 @@ def _format_power_output(
     if output == "magnitude":
         return np.sqrt(np.maximum(power, 0.0))
     if output == "db":
-        return 10.0 * np.log10(np.maximum(power, db_floor))
+        return linear_to_db(power, floor=db_floor)
     raise ValueError(f"Unsupported output scale {output!r}; expected 'power', 'magnitude', or 'db'.")
 
 
@@ -163,7 +165,10 @@ def range_fft(
     if remove_dc:
         arr = arr - np.mean(arr, axis=axis, keepdims=True)
     windowed = _apply_window(arr, window, axis=axis)
-    return np.fft.fft(windowed, n=n_fft, axis=axis)
+    spec = np.fft.fft(windowed, n=n_fft, axis=axis)
+    if arr.dtype == np.complex64:
+        return spec.astype(np.complex64, copy=False)
+    return spec
 
 
 def doppler_fft(
@@ -178,13 +183,15 @@ def doppler_fft(
     arr = np.asarray(range_cube)
     windowed = _apply_window(arr, window, axis=axis)
     spec = np.fft.fft(windowed, n=n_fft, axis=axis)
+    if arr.dtype == np.complex64:
+        spec = spec.astype(np.complex64, copy=False)
     return np.fft.fftshift(spec, axes=axis) if shift else spec
 
 
 def angle_fft(
     cube: np.ndarray,
     *,
-    n_fft: int = 64,
+    n_fft: int = DEFAULT_ANGLE_FFT,
     window: WindowName = None,
     axis: int = 0,
     shift: bool = True,
@@ -193,6 +200,8 @@ def angle_fft(
     arr = np.asarray(cube)
     windowed = _apply_window(arr, window, axis=axis)
     spec = np.fft.fft(windowed, n=n_fft, axis=axis)
+    if arr.dtype == np.complex64:
+        spec = spec.astype(np.complex64, copy=False)
     return np.fft.fftshift(spec, axes=axis) if shift else spec
 
 
@@ -238,7 +247,8 @@ def tdm_doppler_compensate(
     t_shape[t_ax] = n_tx
     d_shape[d_ax] = n_d
     phase = -2.0 * np.pi * (tx_idx.reshape(t_shape) / float(n_tx)) * f_norm.reshape(d_shape)
-    return (arr * np.exp(1j * phase)).astype(arr.dtype, copy=False)
+    phasor = np.exp(1j * phase).astype(arr.dtype, copy=False)
+    return arr * phasor
 
 
 def range_doppler_map(
@@ -252,7 +262,7 @@ def range_doppler_map(
     mti_method: MTIMethod = "mean_sub",
     tx_idx: int | None = None,
     tx_indices: Sequence[int] | None = None,
-    output: Literal["power", "magnitude", "db"] = "power",
+    output: PowerOutputScale = "power",
 ) -> np.ndarray:
     """Compute a 2D Range-Doppler map of shape ``(N_range, N_doppler)``.
 
@@ -272,7 +282,7 @@ def range_angle_map(
     iq: np.ndarray,
     *,
     n_range_fft: int | None = None,
-    n_angle_fft: int = 64,
+    n_angle_fft: int = DEFAULT_ANGLE_FFT,
     range_window: WindowName = "hann",
     angle_window: WindowName = None,
     mti: bool = False,
@@ -280,7 +290,7 @@ def range_angle_map(
     tx_idx: int | None = None,
     tx_indices: Sequence[int] | None = None,
     chirp_reduce: Literal["mean_power", "sum_power", "coherent_zero_doppler"] = "mean_power",
-    output: Literal["power", "magnitude", "db"] = "power",
+    output: PowerOutputScale = "power",
 ) -> np.ndarray:
     """Compute a 2D Range-Angle map of shape ``(N_range, N_angle)``.
 
@@ -308,17 +318,19 @@ def range_angle_map(
         n_ant, _, n_c = r_cube.shape
         if n_c > n_ant:
             # Exact spatial-covariance shortcut: P(r, k) = Re(f_k^T R_r f_k^*)
-            # Avoids materializing (N_angle, N_range, N_chirps) (~10-20x faster, ~1000x less RAM)
+            # Compute R_r in complex128 (tiny (N_range, N_ant, N_ant)) to preserve full dynamic range
+            # even on complex64 inputs, then cast back to input real precision.
+            out_real_dtype = r_cube.real.dtype
             x = _apply_window(r_cube, angle_window, axis=0)  # (N_ant, N_range, N_c)
-            x_r = np.transpose(x, (1, 0, 2))  # (N_range, N_ant, N_c)
+            x_r = np.transpose(x, (1, 0, 2)).astype(np.complex128, copy=False)  # (N_range, N_ant, N_c)
             cov = np.matmul(x_r, np.conj(np.swapaxes(x_r, -1, -2)))  # (N_range, N_ant, N_ant)
             if chirp_reduce == "mean_power":
                 cov = cov / float(n_c)
             f_mat = _shifted_dft_matrix(n_ant, int(n_angle_fft))
-            if cov.dtype == np.complex64:
-                f_mat = f_mat.astype(np.complex64, copy=False)
             rf_h = np.matmul(cov, f_mat.conj().T)  # (N_range, N_ant, N_angle)
-            power = np.maximum(np.sum(np.real(f_mat.T[None, :, :] * rf_h), axis=1), 0.0)
+            power = np.maximum(np.sum(np.real(f_mat.T[None, :, :] * rf_h), axis=1), 0.0).astype(
+                out_real_dtype, copy=False
+            )
         else:
             ra_cube = angle_fft(r_cube, n_fft=n_angle_fft, window=angle_window, axis=0, shift=True)
             mag2 = np.real(ra_cube) ** 2 + np.imag(ra_cube) ** 2  # (N_angle, N_range, N_c)
@@ -332,6 +344,41 @@ def range_angle_map(
         )
 
     return _format_power_output(power, output=output)
+
+
+def _training_ring_sum_2d(
+    arr: np.ndarray,
+    gr: int,
+    gc: int,
+    tr: int,
+    tc: int,
+) -> np.ndarray:
+    """Exact O(H*W) sum over the 4 disjoint training strips excluding the guard box and CUT.
+
+    Never includes the Cell Under Test (CUT) in any intermediate sum, preventing
+    catastrophic floating-point cancellation on ultra-high-SNR / noiseless radar maps.
+    """
+    h, w = arr.shape
+    rad_r = gr + tr
+    rad_c = gc + tc
+
+    # Top and bottom strips: full outer width (2*rad_c + 1), height tr
+    p_h = np.pad(arr, ((0, 0), (rad_c, rad_c)), mode="constant", constant_values=0.0)
+    h_out = sliding_window_view(p_h, 2 * rad_c + 1, axis=1).sum(axis=-1)
+    h_pad = np.pad(h_out, ((rad_r, rad_r), (0, 0)), mode="constant", constant_values=0.0)
+    win_v = sliding_window_view(h_pad, tr, axis=0).sum(axis=-1)
+    top_sum = win_v[:h, :]
+    bottom_sum = win_v[2 * gr + tr + 1 :, :]
+
+    # Left and right strips: inner height (2*gr + 1), width tc
+    p_v = np.pad(arr, ((gr, gr), (0, 0)), mode="constant", constant_values=0.0)
+    v_in = sliding_window_view(p_v, 2 * gr + 1, axis=0).sum(axis=-1)
+    v_pad = np.pad(v_in, ((0, 0), (rad_c, rad_c)), mode="constant", constant_values=0.0)
+    win_h = sliding_window_view(v_pad, tc, axis=1).sum(axis=-1)
+    left_sum = win_h[:, :w]
+    right_sum = win_h[:, 2 * gc + tc + 1 :]
+
+    return top_sum + bottom_sum + left_sum + right_sum
 
 
 def ca_cfar_2d(
@@ -374,6 +421,11 @@ def ca_cfar_2d(
     pmap = np.asarray(power_map, dtype=np.float64)
     if pmap.ndim != 2:
         raise ValueError(f"power_map must be 2D, got shape {pmap.shape}.")
+    if pmap.size > 0 and bool(np.any(pmap < 0.0)):
+        raise ValueError(
+            "power_map must contain non-negative linear power values "
+            "(do not pass output='db' maps directly to ca_cfar_2d)."
+        )
     if int(n_looks) < 1:
         raise ValueError(f"n_looks must be >= 1, got {n_looks}.")
     looks = int(n_looks)
@@ -384,40 +436,29 @@ def ca_cfar_2d(
         raise ValueError(
             f"guard_cells must be >= 0 and training_cells >= 1; got {guard_cells}, {training_cells}."
         )
+    if pmap.size == 0:
+        return np.zeros(pmap.shape, dtype=bool), np.zeros(pmap.shape, dtype=np.float64)
 
-    outer_h = 2 * (gr + tr) + 1
-    outer_w = 2 * (gc + tc) + 1
-    inner_h = 2 * gr + 1
-    inner_w = 2 * gc + 1
-    n_outer = outer_h * outer_w
-    n_inner = inner_h * inner_w
-
-    # Zero-padded summation normalized by exact in-bounds training cell count (no border self-masking)
-    outer_sum = uniform_filter(pmap, size=(outer_h, outer_w), mode="constant", cval=0.0) * n_outer
-    inner_sum = uniform_filter(pmap, size=(inner_h, inner_w), mode="constant", cval=0.0) * n_inner
-    ones = np.ones(pmap.shape, dtype=np.float64)
-    valid_outer = np.rint(
-        uniform_filter(ones, size=(outer_h, outer_w), mode="constant", cval=0.0) * n_outer
-    )
-    valid_inner = np.rint(
-        uniform_filter(ones, size=(inner_h, inner_w), mode="constant", cval=0.0) * n_inner
-    )
-    valid_n_train = np.maximum(valid_outer - valid_inner, 1.0)
-    noise_mean = np.maximum((outer_sum - inner_sum) / valid_n_train, 0.0)
+    # Disjoint 4-strip training sum normalized by exact in-bounds training cell count
+    train_sum = _training_ring_sum_2d(pmap, gr, gc, tr, tc)
+    raw_n_train = _training_ring_sum_2d(np.ones(pmap.shape, dtype=np.float64), gr, gc, tr, tc)
+    has_train = raw_n_train > 0.0
+    safe_n_train = np.where(has_train, raw_n_train, 1.0)
+    noise_mean = np.maximum(train_sum / safe_n_train, 0.0)
 
     if threshold_factor is not None:
         alpha: np.ndarray | float = float(threshold_factor)
     else:
         if not (0.0 < pfa < 1.0):
             raise ValueError(f"pfa must lie in (0, 1), got {pfa}.")
-        unique_m, inv = np.unique(valid_n_train, return_inverse=True)
+        unique_m, inv = np.unique(safe_n_train, return_inverse=True)
         if looks == 1:
             alpha_unique = unique_m * (pfa ** (-1.0 / unique_m) - 1.0)
         else:
             alpha_unique = sp_stats.f.isf(pfa, 2.0 * looks, 2.0 * looks * unique_m)
         alpha = alpha_unique[inv].reshape(pmap.shape)
 
-    threshold = np.maximum(alpha * noise_mean, float(min_power))
+    threshold = np.where(has_train, np.maximum(alpha * noise_mean, float(min_power)), np.inf)
     detections = pmap > threshold
     return detections, threshold
 
@@ -425,6 +466,8 @@ def ca_cfar_2d(
 def range_axis_m(waveform: FMCWWaveform, n_range_fft: int | None = None) -> np.ndarray:
     """Return physical range bin centers in meters for ``range_fft``."""
     n_r = waveform.n_samples_per_chirp if n_range_fft is None else int(n_range_fft)
+    if n_r < 1:
+        raise ValueError(f"n_range_fft must be >= 1, got {n_r}.")
     return np.arange(n_r, dtype=np.float64) * (waveform.max_unambiguous_range / n_r)
 
 
@@ -436,6 +479,8 @@ def velocity_axis_mps(
 ) -> np.ndarray:
     """Return physical Doppler radial velocity bins in m/s for ``doppler_fft``."""
     n_d = waveform.n_chirps if n_doppler_fft is None else int(n_doppler_fft)
+    if n_d < 1:
+        raise ValueError(f"n_doppler_fft must be >= 1, got {n_d}.")
     freqs = np.fft.fftfreq(n_d, d=waveform.effective_t_period)
     if shift:
         freqs = np.fft.fftshift(freqs)
@@ -443,9 +488,9 @@ def velocity_axis_mps(
 
 
 def angle_axis_deg(
-    n_angle_fft: int = 64,
+    n_angle_fft: int = DEFAULT_ANGLE_FFT,
     *,
-    spacing_lambda: float = 0.5,
+    spacing_lambda: float = DEFAULT_ANTENNA_SPACING_LAMBDA,
     shift: bool = True,
     phase_sign: Literal[1, -1] = 1,
 ) -> np.ndarray:
@@ -455,7 +500,14 @@ def angle_axis_deg(
     ``exp(phase_sign * j * 2*pi * d_lambda * m * sin(phi))``, FFT bin spatial
     frequency ``f_k in [-0.5, 0.5)`` satisfies ``sin(phi) = phase_sign * f_k / d_lambda``.
     """
-    spatial_freq = np.fft.fftfreq(int(n_angle_fft), d=1.0)
+    n_a = int(n_angle_fft)
+    if n_a < 1:
+        raise ValueError(f"n_angle_fft must be >= 1, got {n_a}.")
+    if spacing_lambda <= 0.0:
+        raise ValueError(f"spacing_lambda must be > 0, got {spacing_lambda}.")
+    if phase_sign not in (1, -1):
+        raise ValueError(f"phase_sign must be +1 or -1, got {phase_sign}.")
+    spatial_freq = np.fft.fftfreq(n_a, d=1.0)
     if shift:
         spatial_freq = np.fft.fftshift(spatial_freq)
     sin_phi = np.clip(phase_sign * spatial_freq / float(spacing_lambda), -1.0, 1.0)

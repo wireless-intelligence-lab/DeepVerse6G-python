@@ -13,20 +13,25 @@ Fixes legacy 0.x Bug #5 and Bug #7:
 
 from __future__ import annotations
 
-from typing import Callable, Literal
+from collections.abc import Callable
+from typing import Literal
 
 import numpy as np
 
 from ..config.schema import AntennaConfig, RadiationPatternType, resolve_antenna_configs
-from .constants import db_to_linear
+from .constants import DEFAULT_ANTENNA_SPACING_LAMBDA, db_to_linear
 from .coordinates import (
     cartesian_to_spherical,
     gcs_to_lcs_rotation,
-    rotate_spherical_angles,
     spherical_to_cartesian,
 )
 
 PatternFn = Callable[[np.ndarray, np.ndarray], np.ndarray]
+
+# 3GPP TR 38.901 Table 7.3-1 directional element pattern parameters
+_TR38901_HPBW_DEG: float = 65.0
+_TR38901_MAX_ATTEN_DB: float = 30.0
+_TR38901_BEAM_FACTOR: float = 12.0
 
 
 def _regular_grid_positions_lambda(
@@ -76,7 +81,7 @@ class Antenna:
     def __init__(
         self,
         shape: tuple[int, int] = (1, 1),
-        spacing: float | tuple[float, float] = 0.5,
+        spacing: float | tuple[float, float] = DEFAULT_ANTENNA_SPACING_LAMBDA,
         rotation: tuple[float, float, float] | None = None,
         fov: tuple[float, float] | None = None,
         *,
@@ -101,15 +106,9 @@ class Antenna:
             s = float(spacing)
             self.spacing = (s, s)
 
-        self.rotation: tuple[float, float, float] | None = (
-            None if rotation is None else (float(rotation[0]), float(rotation[1]), float(rotation[2]))
-        )
-        if self.rotation is not None and any(a != 0.0 for a in self.rotation):
-            self._rot_matrix_T: np.ndarray | None = (
-                gcs_to_lcs_rotation(*self.rotation).as_matrix().T.copy()
-            )
-        else:
-            self._rot_matrix_T = None
+        self._rotation: tuple[float, float, float] | None = None
+        self._rot_matrix_T: np.ndarray | None = None
+        self.rotation = rotation
         self.fov: tuple[float, float] | None = (
             None if fov is None else (float(fov[0]), float(fov[1]))
         )
@@ -160,6 +159,24 @@ class Antenna:
         )
 
     @property
+    def rotation(self) -> tuple[float, float, float] | None:
+        """Array orientation Euler angles ``(gamma, beta, alpha)`` in degrees."""
+        return self._rotation
+
+    @rotation.setter
+    def rotation(self, value: tuple[float, float, float] | None) -> None:
+        if value is None:
+            self._rotation = None
+            self._rot_matrix_T = None
+            return
+        rot = (float(value[0]), float(value[1]), float(value[2]))
+        self._rotation = rot
+        if any(a != 0.0 for a in rot):
+            self._rot_matrix_T = gcs_to_lcs_rotation(*rot).as_matrix().T.copy()
+        else:
+            self._rot_matrix_T = None
+
+    @property
     def num_elements(self) -> int:
         """Total number of physical radiating elements before sub-array combining."""
         return int(self.positions_lambda.shape[0])
@@ -179,9 +196,12 @@ class Antenna:
         """Transform global spherical angles ``(theta, phi)`` (radians) into this antenna's LCS."""
         theta_arr = np.asarray(theta, dtype=np.float64)
         phi_arr = np.asarray(phi, dtype=np.float64)
-        if self._rot_matrix_T is None:
-            return theta_arr.copy(), phi_arr.copy()
         orig_shape = np.broadcast_shapes(theta_arr.shape, phi_arr.shape)
+        if self._rot_matrix_T is None:
+            return (
+                np.broadcast_to(theta_arr, orig_shape).copy(),
+                np.broadcast_to(phi_arr, orig_shape).copy(),
+            )
         if int(np.prod(orig_shape)) == 0:
             return np.empty(orig_shape, dtype=np.float64), np.empty(orig_shape, dtype=np.float64)
         u_gcs = spherical_to_cartesian(
@@ -254,14 +274,22 @@ class Antenna:
             phi_deg = np.degrees(phi_b)
             # Wrap phi to [-180, 180]
             phi_deg = (phi_deg + 180.0) % 360.0 - 180.0
-            a_v = -np.minimum(12.0 * ((theta_deg - 90.0) / 65.0) ** 2, 30.0)
-            a_h = -np.minimum(12.0 * (phi_deg / 65.0) ** 2, 30.0)
-            a_total_db = -np.minimum(-(a_v + a_h), 30.0)
+            a_v = -np.minimum(
+                _TR38901_BEAM_FACTOR * ((theta_deg - 90.0) / _TR38901_HPBW_DEG) ** 2,
+                _TR38901_MAX_ATTEN_DB,
+            )
+            a_h = -np.minimum(
+                _TR38901_BEAM_FACTOR * (phi_deg / _TR38901_HPBW_DEG) ** 2,
+                _TR38901_MAX_ATTEN_DB,
+            )
+            a_total_db = -np.minimum(-(a_v + a_h), _TR38901_MAX_ATTEN_DB)
             return np.sqrt(db_to_linear(a_total_db))
 
         if self.radiation_pattern == "custom":
-            assert self._custom_pattern_fn is not None
-            return np.asarray(self._custom_pattern_fn(theta_b, phi_b))
+            if self._custom_pattern_fn is None:
+                raise ValueError("custom_pattern_fn must be set when radiation_pattern='custom'.")
+            val = np.asarray(self._custom_pattern_fn(theta_b, phi_b))
+            return np.broadcast_to(val, out_shape).copy()
 
         raise ValueError(f"Unknown radiation_pattern: {self.radiation_pattern!r}")
 
@@ -279,12 +307,16 @@ class Antenna:
         where ``r_n`` is the 3D element coordinate in wavelengths and ``u`` is the unit direction.
 
         If ``elevation_combining_weights`` is configured and ``apply_elevation_combining=True``,
-        combines the ``N_z`` vertical elements per horizontal column using ``w_el^H`` (or linear
-        weighted sum ``sum_z w_z * a_{z, y}``), returning shape ``(N_y, P)``.
+        combines the ``N_z`` vertical elements per horizontal column via Hermitian inner product
+        ``w_el^H a_el`` (``sum_z conj(w_z) * a_{z, y}``), returning shape ``(N_y, P)``.
         """
-        theta_arr = np.asarray(theta, dtype=np.float64).reshape(-1)
-        phi_arr = np.asarray(phi, dtype=np.float64).reshape(-1)
-        n_paths = theta_arr.shape[0]
+        theta_b, phi_b = np.broadcast_arrays(
+            np.asarray(theta, dtype=np.float64),
+            np.asarray(phi, dtype=np.float64),
+        )
+        theta_arr = theta_b.reshape(-1)
+        phi_arr = phi_b.reshape(-1)
+        n_paths = int(theta_arr.size)
         if n_paths == 0:
             n_out = self.num_ports if apply_elevation_combining else self.num_elements
             return np.empty((n_out, 0), dtype=np.complex128)

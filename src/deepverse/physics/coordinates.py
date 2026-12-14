@@ -71,12 +71,7 @@ def gcs_to_lcs_rotation(
     alpha_deg : float
         Bearing / yaw angle about the z-axis (degrees).
     """
-    lcs_to_gcs = Rotation.from_euler(
-        "ZYX",
-        [float(alpha_deg), float(beta_deg), float(gamma_deg)],
-        degrees=True,
-    )
-    return lcs_to_gcs.inv()
+    return lcs_to_gcs_rotation(gamma_deg, beta_deg, alpha_deg).inv()
 
 
 def lcs_to_gcs_rotation(
@@ -108,14 +103,14 @@ def rotate_spherical_angles(
     """
     theta_arr = np.asarray(theta, dtype=np.float64)
     phi_arr = np.asarray(phi, dtype=np.float64)
-    if rotation_deg is None:
-        return theta_arr.copy(), phi_arr.copy()
+    orig_shape = np.broadcast_shapes(theta_arr.shape, phi_arr.shape)
+    if rotation_deg is None or all(a == 0.0 for a in rotation_deg):
+        return (
+            np.broadcast_to(theta_arr, orig_shape).copy(),
+            np.broadcast_to(phi_arr, orig_shape).copy(),
+        )
 
     gamma_deg, beta_deg, alpha_deg = rotation_deg
-    if gamma_deg == 0.0 and beta_deg == 0.0 and alpha_deg == 0.0:
-        return theta_arr.copy(), phi_arr.copy()
-
-    orig_shape = np.broadcast_shapes(theta_arr.shape, phi_arr.shape)
     if int(np.prod(orig_shape)) == 0:
         return np.empty(orig_shape, dtype=np.float64), np.empty(orig_shape, dtype=np.float64)
 

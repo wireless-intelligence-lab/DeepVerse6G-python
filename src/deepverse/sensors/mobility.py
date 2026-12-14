@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
 from typing import Any
+import warnings
 
 import numpy as np
 import scipy.io
@@ -55,8 +56,10 @@ class MobilityLoader:
             else (catalog.scenario_root / catalog.mobility_file)
         )
         self._lock = Lock()
-        self._loaded: bool = False
+        self._reset_buffers()
 
+    def _reset_buffers(self) -> None:
+        self._loaded: bool = False
         # Compact Struct-of-Arrays (SoA) buffers
         self._object_ids: np.ndarray = np.empty(0, dtype=np.int64)
         self._scene_indices: np.ndarray = np.empty(0, dtype=np.int64)
@@ -82,19 +85,7 @@ class MobilityLoader:
         self.catalog = state["catalog"]
         self._mat_path = state["_mat_path"]
         self._lock = Lock()
-        self._loaded = False
-        self._object_ids = np.empty(0, dtype=np.int64)
-        self._scene_indices = np.empty(0, dtype=np.int64)
-        self._type_indices = np.empty(0, dtype=np.int32)
-        self._type_names = []
-        self._positions = np.empty((0, 3), dtype=np.float64)
-        self._velocities = np.empty((0, 3), dtype=np.float64)
-        self._rotations = np.empty((0, 3), dtype=np.float64)
-        self._dimensions = np.empty((0, 3), dtype=np.float64)
-        self._extras = {}
-        self._scene_slices = {}
-        self._object_rows = {}
-        self._obj_scene_row = {}
+        self._reset_buffers()
 
     def _ensure_loaded(self) -> None:
         if self._loaded:
@@ -136,6 +127,13 @@ class MobilityLoader:
 
             # Align scene keys with catalog.scene_ids when lengths match (e.g. non-0-based scene IDs)
             cat_sids = self.catalog.scene_ids
+            if len(cat_sids) > 0 and len(raw_scenes) > 0 and len(cat_sids) != len(raw_scenes):
+                warnings.warn(
+                    f"Mobility file {self._mat_path.name} has {len(raw_scenes)} scenes while "
+                    f"catalog discovered {len(cat_sids)} scenes; falling back to 0-based mobility indexing.",
+                    UserWarning,
+                    stacklevel=2,
+                )
             use_cat_sids = len(cat_sids) == len(raw_scenes) and len(cat_sids) > 0
 
             for t, sample in enumerate(raw_scenes):
@@ -147,6 +145,8 @@ class MobilityLoader:
                     objs = [objs]
                 elif objs is None:
                     objs = []
+                elif isinstance(objs, np.ndarray):
+                    objs = [objs.item()] if objs.ndim == 0 else list(objs.ravel())
 
                 start_row = len(oids)
                 for obj in objs:
@@ -154,8 +154,11 @@ class MobilityLoader:
                         continue
                     row = len(oids)
                     oid = int(obj["id"])
-                    type_info = type_map.get(obj.get("type"), {})
-                    type_name = str(type_info.get("name", obj.get("type", "unknown")))
+                    raw_type = obj.get("type")
+                    if isinstance(raw_type, np.ndarray):
+                        raw_type = raw_type.item() if raw_type.size == 1 else tuple(raw_type.ravel().tolist())
+                    type_info = type_map.get(raw_type, {}) if not isinstance(raw_type, (list, dict)) else {}
+                    type_name = str(type_info.get("name", raw_type if raw_type is not None else "unknown"))
                     t_i = type_name_to_idx.get(type_name)
                     if t_i is None:
                         t_i = len(type_names)
@@ -251,3 +254,9 @@ class MobilityLoader:
             scenes = scenes[order]
             positions = positions[order]
         return scenes, positions
+
+    def __repr__(self) -> str:
+        return (
+            f"MobilityLoader(available={self.available}, "
+            f"loaded={self._loaded}, file={self._mat_path.name if self._mat_path else None!r})"
+        )

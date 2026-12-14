@@ -12,8 +12,9 @@ Key improvements over legacy 0.x ``wireless/Paths.py``:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Mapping
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -185,6 +186,23 @@ class Paths:
             antenna_applied=self.antenna_applied,
         )
 
+    def _take(self, selector: np.ndarray) -> Paths:
+        """Slice all path arrays consistently using a boolean mask or integer index array."""
+        return Paths(
+            power=self.power[selector].copy(),
+            phase=self.phase[selector].copy(),
+            toa=self.toa[selector].copy(),
+            dod_theta=self.dod_theta[selector].copy(),
+            dod_phi=self.dod_phi[selector].copy(),
+            doa_theta=self.doa_theta[selector].copy(),
+            doa_phi=self.doa_phi[selector].copy(),
+            carrier_freq=self.carrier_freq,
+            doppler_vel=self.doppler_vel[selector].copy(),
+            doppler_acc=self.doppler_acc[selector].copy(),
+            los=None if self.los is None else self.los[selector].copy(),
+            antenna_applied=self.antenna_applied,
+        )
+
     def filter_mask(self, mask: np.ndarray) -> Paths:
         """Return a new ``Paths`` retaining only entries where ``mask`` is True."""
         bool_mask = np.asarray(mask, dtype=bool).reshape(-1)
@@ -192,20 +210,26 @@ class Paths:
             raise ValueError(
                 f"Filter mask length ({bool_mask.shape[0]}) does not match num_paths ({self.num_paths})."
             )
-        return Paths(
-            power=self.power[bool_mask].copy(),
-            phase=self.phase[bool_mask].copy(),
-            toa=self.toa[bool_mask].copy(),
-            dod_theta=self.dod_theta[bool_mask].copy(),
-            dod_phi=self.dod_phi[bool_mask].copy(),
-            doa_theta=self.doa_theta[bool_mask].copy(),
-            doa_phi=self.doa_phi[bool_mask].copy(),
-            carrier_freq=self.carrier_freq,
-            doppler_vel=self.doppler_vel[bool_mask].copy(),
-            doppler_acc=self.doppler_acc[bool_mask].copy(),
-            los=None if self.los is None else self.los[bool_mask].copy(),
-            antenna_applied=self.antenna_applied,
+        return self._take(bool_mask)
+
+    def filter_finite(self) -> Paths:
+        """Return a new ``Paths`` removing any path with NaN/Inf in any physical field."""
+        if self.num_paths == 0:
+            return self
+        mask = (
+            np.isfinite(self.power)
+            & np.isfinite(self.phase)
+            & np.isfinite(self.toa)
+            & np.isfinite(self.dod_theta)
+            & np.isfinite(self.dod_phi)
+            & np.isfinite(self.doa_theta)
+            & np.isfinite(self.doa_phi)
+            & np.isfinite(self.doppler_vel)
+            & np.isfinite(self.doppler_acc)
         )
+        if bool(np.all(mask)):
+            return self
+        return self._take(mask)
 
     def filter_delay(self, max_toa: float, min_toa: float = 0.0) -> Paths:
         """Return a new ``Paths`` keeping paths with ``min_toa <= toa < max_toa``."""
@@ -247,24 +271,14 @@ class Paths:
                 idx = valid_idx[sub[np.argsort(valid_powers[sub])[::-1]]]
         else:
             if self.num_paths <= k:
-                return self
-            idx = np.argpartition(self.power, -k)[-k:]
-            idx = idx[np.argsort(self.power[idx])[::-1]]
+                if self.num_paths <= 1 or bool(np.all(self.power[:-1] >= self.power[1:])):
+                    return self
+                idx = np.argsort(self.power)[::-1]
+            else:
+                idx = np.argpartition(self.power, -k)[-k:]
+                idx = idx[np.argsort(self.power[idx])[::-1]]
 
-        return Paths(
-            power=self.power[idx].copy(),
-            phase=self.phase[idx].copy(),
-            toa=self.toa[idx].copy(),
-            dod_theta=self.dod_theta[idx].copy(),
-            dod_phi=self.dod_phi[idx].copy(),
-            doa_theta=self.doa_theta[idx].copy(),
-            doa_phi=self.doa_phi[idx].copy(),
-            carrier_freq=self.carrier_freq,
-            doppler_vel=self.doppler_vel[idx].copy(),
-            doppler_acc=self.doppler_acc[idx].copy(),
-            los=None if self.los is None else self.los[idx].copy(),
-            antenna_applied=self.antenna_applied,
-        )
+        return self._take(idx)
 
     def cir(
         self,
@@ -281,7 +295,7 @@ class Paths:
             Evaluation time ``t`` (seconds) for Doppler phase. When ``None`` (default),
             uses ``t = self.toa`` for compatibility with snapshot OFDM channel evaluation.
         """
-        a = np.sqrt(np.maximum(self.power, 0.0)) * np.exp(1j * self.phase)
+        a = np.sqrt(np.fmax(self.power, 0.0)) * np.exp(1j * self.phase)
         if doppler_shift and self.num_paths > 0:
             a = self.apply_doppler(a, time_offset=time_offset)
         return a, self.toa
@@ -344,14 +358,11 @@ class Paths:
             g_rx = rx_antenna.element_pattern_gain(doa_theta_f, doa_phi_f)
             # element_pattern_gain returns field amplitude gain; power scales by |g|^2
             power_f = power_f * (np.abs(g_tx) ** 2) * (np.abs(g_rx) ** 2)
-            if np.iscomplexobj(g_tx):
-                phase_f = phase_f + np.angle(g_tx)
-            elif np.any(g_tx < 0.0):
-                phase_f = phase_f + np.where(g_tx < 0.0, np.pi, 0.0)
-            if np.iscomplexobj(g_rx):
-                phase_f = phase_f + np.angle(g_rx)
-            elif np.any(g_rx < 0.0):
-                phase_f = phase_f + np.where(g_rx < 0.0, np.pi, 0.0)
+            for gain in (g_tx, g_rx):
+                if np.iscomplexobj(gain):
+                    phase_f = phase_f + np.angle(gain)
+                elif np.any(gain < 0.0):
+                    phase_f = phase_f + np.where(gain < 0.0, np.pi, 0.0)
 
         return Paths(
             power=power_f,

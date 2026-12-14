@@ -11,7 +11,13 @@ framework for 6G sensing and communication research.
 
    introduction
    quickstart
+   presets_and_config
+   physics_and_dsp
+   ml_workflows
    digital_twin_guide
+   cli
+   migration_guide
+   faq
 
 .. toctree::
    :maxdepth: 2
