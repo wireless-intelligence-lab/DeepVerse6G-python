@@ -182,3 +182,74 @@ def test_mat_path_reader_bs_ue_cache_and_prefetch(tmp_path: Path) -> None:
     streamed = list(reader.iter_prefetch([0, 1, 2, 3, 4], link_type="bs-bs", num_workers=3))
     assert [item.scene_id for item in streamed] == [0, 1, 2, 3, 4]
     assert np.allclose([item.paths.toa[0] for item in streamed], [1e-7, 2e-7, 3e-7, 4e-7, 5e-7])
+
+
+def test_real_matlab_struct_p_field_and_root_scenario_yaml(tmp_path: Path) -> None:
+    """Regression test for real Wireless InSite dtype=[('p', 'O')] structs and root scenario.yaml."""
+    sc = tmp_path / "RealLayout"
+    (sc / "wireless" / "scene_0").mkdir(parents=True)
+    (sc / "wireless" / "scene_1").mkdir(parents=True)
+    (sc / "LiDAR" / "bs1").mkdir(parents=True)
+    (sc / "LiDAR" / "bs1" / "0.ply").write_bytes(b"ply")
+
+    scipy.io.savemat(
+        sc / "wireless" / "params.mat",
+        {
+            "carrier_freq": np.array([[28e9]]),
+            "transmit_power": np.array([[0.0]]),
+            "num_BS": np.array([[1]]),
+            "user_grids": np.array([[1, 1, 1]]),
+            "doppler_available": np.array([[1]]),
+            "dual_polar_available": np.array([[0]]),
+        },
+    )
+    # Root-level scenario.yaml (not in param/) with lowercase 'lidar' matching 'LiDAR'
+    (sc / "scenario.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "modalities": [
+                    {"name": "LiDAR", "path": "lidar", "sensors": [{"id": "bs1"}]},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    p_mat = np.zeros((10, 2), dtype=np.float64)
+    p_mat[1] = [1e-7, 2e-7]
+    p_mat[2] = [-80.0, -90.0]
+    p_mat[4] = [90.0, 90.0]
+    p_mat[6] = [90.0, 90.0]
+
+    # Exact MATLAB struct array: channels[0, 0] has dtype=[('p', 'O')]
+    struct_cell = np.empty((1, 1), dtype=[("p", "O")])
+    struct_cell[0, 0]["p"] = p_mat
+    outer = np.empty((1, 1), dtype=object)
+    outer[0, 0] = struct_cell
+
+    scipy.io.savemat(
+        sc / "wireless" / "scene_0" / "BS1_BS.mat",
+        {"channels": outer, "rx_locs": np.array([[0.0, 0.0, 5.0, 0.0, 0.0]])},
+    )
+    # UE spawns only in scene_1 (not scene_0!)
+    scipy.io.savemat(
+        sc / "wireless" / "scene_1" / "BS1_BS.mat",
+        {"channels": outer, "rx_locs": np.array([[0.0, 0.0, 5.0, 0.0, 0.0]])},
+    )
+    scipy.io.savemat(
+        sc / "wireless" / "scene_1" / "BS1_UE_0-1.mat",
+        {"channels": outer, "rx_locs": np.array([[10.0, 0.0, 1.5, 10.6, 80.0]])},
+    )
+
+    cat = ScenarioCatalog.discover(sc, use_cache=False)
+    assert len(cat.lidars) == 1 and cat.lidars[0].num_files == 1
+    assert cat.num_ue_estimate == 1
+
+    reader = MatPathReader(cat)
+    bs_link = reader.load_bs_bs(0, 0, 0)
+    assert bs_link.paths.num_paths == 2
+    assert np.isclose(bs_link.paths.toa[0], 1e-7)
+
+    ue_link = reader.load_bs_ue(1, 0, 0)
+    assert ue_link.paths.num_paths == 2
+    assert np.allclose(ue_link.rx_loc, [10.0, 0.0, 1.5])

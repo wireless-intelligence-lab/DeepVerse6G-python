@@ -60,6 +60,9 @@ all = [
     "DeepVerse[gpu,io,vis,dev]",
 ]
 
+[project.scripts]
+deepverse = "deepverse.cli:main"
+
 [project.urls]
 Homepage = "https://deepverse6g.net/"
 Repository = "https://github.com/wireless-intelligence-lab/DeepVerse6G-python"

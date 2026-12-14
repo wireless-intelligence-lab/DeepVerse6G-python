@@ -42,9 +42,13 @@ class LinkData:
 
 
 def _unwrap_channel_matrix(channels_obj: np.ndarray, local_idx: int) -> np.ndarray:
-    """Safely extract the 2D numeric ``(num_features, num_paths)`` matrix from MATLAB cell arrays."""
+    """Safely extract the 2D numeric ``(num_features, num_paths)`` matrix from MATLAB cell/struct arrays.
+
+    Handles both real Wireless InSite ``dtype=[('p', 'O')]`` MATLAB structs (``channels[0][rx][0][0]['p']``)
+    and plain nested object cell arrays.
+    """
     arr = np.asarray(channels_obj)
-    # Typical MATLAB cell layout: shape (1, N_rx) where element [0, local_idx] is a (1, 1) object
+    # Typical MATLAB cell layout: shape (1, N_rx) where element [0, local_idx] is a (1, 1) struct/object
     if arr.ndim == 2 and arr.shape[0] == 1:
         cell = arr[0, local_idx]
     elif arr.ndim == 1:
@@ -52,9 +56,22 @@ def _unwrap_channel_matrix(channels_obj: np.ndarray, local_idx: int) -> np.ndarr
     else:
         cell = arr.reshape(-1)[local_idx]
 
-    # Peel nested 1x1 MATLAB cell wrappers until we reach the 2D numeric matrix
-    while isinstance(cell, np.ndarray) and cell.dtype == object and cell.size == 1:
-        cell = cell.reshape(-1)[0]
+    # Peel nested 1x1 MATLAB cell and structured-dtype wrappers (e.g. dtype=[('p', 'O')], np.void)
+    while True:
+        if isinstance(cell, np.void):
+            cell = cell["p"] if (cell.dtype.names and "p" in cell.dtype.names) else cell[0]
+            continue
+        if isinstance(cell, np.ndarray):
+            if cell.dtype.names:
+                if cell.size == 0:
+                    return np.empty((10, 0), dtype=np.float64)
+                first = cell.reshape(-1)[0]
+                cell = first["p"] if "p" in cell.dtype.names else first[0]
+                continue
+            if cell.dtype == object and cell.size == 1:
+                cell = cell.reshape(-1)[0]
+                continue
+        break
 
     mat = np.asarray(cell, dtype=np.float64)
     if mat.size == 0:

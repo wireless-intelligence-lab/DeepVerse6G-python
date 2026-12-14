@@ -138,12 +138,14 @@ class ScenarioCatalog:
 
     def bs_ue_mat_path(self, scene_id: int, tx_bs_0based: int, ue_idx: int) -> tuple[Path, int]:
         """Resolve ``(mat_path, ue_start)`` for a given ``(scene_id, tx_bs_0based, ue_idx)``."""
+        scene_path = self.scene_dir(scene_id)
         spans = self.ue_file_spans.get(tx_bs_0based, [])
         for span in spans:
             if span.ue_start <= ue_idx <= span.ue_end:
-                return self.scene_dir(scene_id) / span.filename, span.ue_start
-        # Fallback: scan the specific scene directory once if scene layout differs from template
-        scene_path = self.scene_dir(scene_id)
+                cand = scene_path / span.filename
+                if cand.is_file():
+                    return cand, span.ue_start
+        # Dynamic CARLA scenes may have varying UE counts per scene -> scan this scene dir once
         if scene_path.is_dir():
             for entry in os.scandir(scene_path):
                 m = _BS_UE_FILE_RE.match(entry.name)
@@ -177,13 +179,16 @@ class ScenarioCatalog:
                 # Stale or incompatible cache -> rebuild cleanly
                 pass
 
-        # 1. Auto-detect config file (prefer v1 YAML/JSON over legacy .m)
+        # 1. Auto-detect config file (prefer param/config.*, then root config.*)
         detected_cfg: str | None = None
         param_dir = root / "param"
-        for candidate in ("config.yaml", "config.yml", "config.json", "config.m"):
-            cand_path = param_dir / candidate
-            if cand_path.is_file():
-                detected_cfg = str(cand_path.relative_to(root).as_posix())
+        for base_dir in (param_dir, root):
+            for candidate in ("config.yaml", "config.yml", "config.json", "config.m"):
+                cand_path = base_dir / candidate
+                if cand_path.is_file():
+                    detected_cfg = str(cand_path.relative_to(root).as_posix())
+                    break
+            if detected_cfg is not None:
                 break
 
         # 2. Scan wireless/params.mat and wireless/scene_* with fast os.scandir
@@ -207,43 +212,53 @@ class ScenarioCatalog:
                             scene_ids.append(int(m.group(1)))
             scene_ids.sort()
 
-            # Inspect the first scene once to discover BS and UE file templates
+            # Probe up to 5 evenly-spaced scenes (scene_0 in CARLA may have 0 spawned vehicles)
             if scene_ids:
-                first_scene = wireless_dir / f"scene_{scene_ids[0]}"
-                with os.scandir(first_scene) as it:
-                    for entry in it:
-                        if not entry.is_file():
-                            continue
-                        m_bs = _BS_BS_FILE_RE.match(entry.name)
-                        if m_bs:
-                            bs_ids_set.add(int(m_bs.group(1)))
-                            continue
-                        m_ue = _BS_UE_FILE_RE.match(entry.name)
-                        if m_ue:
-                            tx_1 = int(m_ue.group(1))
-                            u_start = int(m_ue.group(2))
-                            u_end = int(m_ue.group(3))
-                            bs_ids_set.add(tx_1)
-                            ue_spans.setdefault(tx_1 - 1, []).append(
-                                UEFileSpan(
-                                    filename=entry.name,
-                                    tx_bs_0based=tx_1 - 1,
-                                    ue_start=u_start,
-                                    ue_end=u_end,
+                n_sc = len(scene_ids)
+                probe_positions = sorted({0, n_sc // 4, n_sc // 2, (3 * n_sc) // 4, n_sc - 1})
+                ue_template_scene: Path | None = None
+                for pos in probe_positions:
+                    sc_dir = wireless_dir / f"scene_{scene_ids[pos]}"
+                    found_ue_here: dict[int, list[UEFileSpan]] = {}
+                    with os.scandir(sc_dir) as it:
+                        for entry in it:
+                            if not entry.is_file():
+                                continue
+                            m_bs = _BS_BS_FILE_RE.match(entry.name)
+                            if m_bs:
+                                bs_ids_set.add(int(m_bs.group(1)))
+                                continue
+                            m_ue = _BS_UE_FILE_RE.match(entry.name)
+                            if m_ue:
+                                tx_1 = int(m_ue.group(1))
+                                u_start = int(m_ue.group(2))
+                                u_end = int(m_ue.group(3))
+                                bs_ids_set.add(tx_1)
+                                found_ue_here.setdefault(tx_1 - 1, []).append(
+                                    UEFileSpan(
+                                        filename=entry.name,
+                                        tx_bs_0based=tx_1 - 1,
+                                        ue_start=u_start,
+                                        ue_end=u_end,
+                                    )
                                 )
-                            )
+                    if found_ue_here and not ue_spans:
+                        ue_spans = found_ue_here
+                        ue_template_scene = sc_dir
+                    if bs_ids_set and ue_spans:
+                        break
 
                 for tx_k in ue_spans:
                     ue_spans[tx_k].sort(key=lambda s: s.ue_start)
 
-                # Inspect exact UE count from first BS's UE files (avoids inclusive/exclusive ambiguity)
-                if ue_spans:
+                # Inspect exact UE count from first BS's UE files in the sampled scene
+                if ue_spans and ue_template_scene is not None:
                     first_tx = min(ue_spans.keys())
                     total_ues = 0
                     for span in ue_spans[first_tx]:
                         try:
                             mat = scipy.io.loadmat(
-                                first_scene / span.filename, variable_names=["rx_locs"]
+                                ue_template_scene / span.filename, variable_names=["rx_locs"]
                             )
                             if "rx_locs" in mat:
                                 total_ues += int(np.asarray(mat["rx_locs"]).shape[0])
@@ -258,34 +273,63 @@ class ScenarioCatalog:
         else:
             bs_ids_1based = sorted(bs_ids_set)
 
-        # 3. Parse param/scenario.yaml for camera, LiDAR, and mobility metadata
+        # 3. Parse param/scenario.yaml or root scenario.yaml for camera, LiDAR, and mobility metadata
         cameras: list[SensorEntry] = []
         lidars: list[SensorEntry] = []
         mobility_file: str | None = None
 
-        scenario_yaml = param_dir / "scenario.yaml"
-        if scenario_yaml.is_file():
+        scenario_yaml: Path | None = None
+        for cand_yaml in (param_dir / "scenario.yaml", root / "scenario.yaml"):
+            if cand_yaml.is_file():
+                scenario_yaml = cand_yaml
+                break
+
+        def _resolve_case_insensitive(base: Path, rel_name: str) -> Path:
+            direct = base / rel_name
+            if direct.exists():
+                return direct
+            parts = Path(rel_name).parts
+            cur = base
+            for part in parts:
+                nxt = cur / part
+                if nxt.exists():
+                    cur = nxt
+                    continue
+                if cur.is_dir():
+                    match = next((e.path for e in os.scandir(cur) if e.name.lower() == part.lower()), None)
+                    if match is not None:
+                        cur = Path(match)
+                        continue
+                return direct
+            return cur
+
+        if scenario_yaml is not None:
             sc_meta = yaml.safe_load(scenario_yaml.read_text(encoding="utf-8")) or {}
             for mod in sc_meta.get("modalities", []):
                 mod_name = str(mod.get("name", ""))
                 mod_rel = str(mod.get("path", ""))
-                mod_abs = root / mod_rel
+                mod_abs = _resolve_case_insensitive(root, mod_rel)
                 if "object" in mod_name.lower():
                     if mod_abs.is_file():
-                        mobility_file = Path(mod_rel).as_posix()
+                        mobility_file = mod_abs.relative_to(root).as_posix()
                     continue
 
                 for sensor in mod.get("sensors", []):
                     sid = str(sensor.get("id", ""))
-                    s_dir = mod_abs / sid
+                    s_dir = _resolve_case_insensitive(mod_abs, sid)
                     n_files = 0
                     if s_dir.is_dir():
                         with os.scandir(s_dir) as it:
                             n_files = sum(1 for e in it if e.is_file())
+                    rel_dir = (
+                        s_dir.relative_to(root).as_posix()
+                        if s_dir.exists()
+                        else (Path(mod_rel) / sid).as_posix()
+                    )
                     entry = SensorEntry(
                         sensor_id=sid,
                         modality=mod_name,
-                        directory=(Path(mod_rel) / sid).as_posix(),
+                        directory=rel_dir,
                         properties=dict(sensor.get("properties", {}) or {}),
                         num_files=n_files,
                     )

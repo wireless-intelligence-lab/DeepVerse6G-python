@@ -83,8 +83,79 @@ def _read_ply_numpy(path: Path) -> np.ndarray:
     raise ValueError(f"Unsupported PLY format {fmt!r} in {path}.")
 
 
+def _read_pcd_numpy(path: Path) -> np.ndarray:
+    """Read ASCII or binary PCL ``.pcd`` (v0.7) point clouds in pure NumPy (returns float32 ``(N, 3)``)."""
+    with open(path, "rb") as fh:
+        fields: list[str] = []
+        sizes: list[int] = []
+        types: list[str] = []
+        counts: list[int] = []
+        n_points: int = 0
+        data_mode: str | None = None
+
+        while True:
+            raw_line = fh.readline()
+            if not raw_line:
+                raise ValueError(f"Unexpected EOF in PCD header: {path}")
+            line = raw_line.decode("ascii", errors="replace").strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split()
+            key = parts[0].upper()
+            if key == "FIELDS":
+                fields = parts[1:]
+            elif key == "SIZE":
+                sizes = [int(x) for x in parts[1:]]
+            elif key == "TYPE":
+                types = [x.upper() for x in parts[1:]]
+            elif key == "COUNT":
+                counts = [int(x) for x in parts[1:]]
+            elif key == "POINTS":
+                n_points = int(parts[1])
+            elif key == "DATA":
+                data_mode = parts[1].lower()
+                break
+
+        if n_points == 0:
+            return np.empty((0, 3), dtype=np.float32)
+
+        if not counts:
+            counts = [1] * len(fields)
+
+        # Resolve column indices for x, y, z (default to first 3 columns if unnamed)
+        lower_fields = [f.lower() for f in fields]
+        if all(c in lower_fields for c in ("x", "y", "z")):
+            xyz_names = [fields[lower_fields.index(c)] for c in ("x", "y", "z")]
+            xyz_idx = [lower_fields.index(c) for c in ("x", "y", "z")]
+        else:
+            xyz_names = fields[:3]
+            xyz_idx = [0, 1, 2]
+
+        if data_mode == "ascii":
+            total_cols = sum(counts)
+            text = fh.read().decode("ascii", errors="replace")
+            flat = np.fromstring(text, sep=" ", dtype=np.float64)
+            if total_cols > 0 and flat.size >= n_points * total_cols:
+                mat = flat[: n_points * total_cols].reshape(n_points, total_cols)
+                return mat[:, xyz_idx].astype(np.float32, copy=False)
+            # Fallback to line-based parsing if non-numeric trailing columns exist
+            rows = np.loadtxt(text.splitlines(), dtype=np.float32, usecols=xyz_idx, ndmin=2)
+            return rows
+
+        if data_mode == "binary":
+            type_char = {"F": "f", "I": "i", "U": "u"}
+            dtype_spec = []
+            for fname, fsize, ftype, fcount in zip(fields, sizes, types, counts):
+                base = f"<{type_char[ftype]}{fsize}"
+                dtype_spec.append((fname, base) if fcount == 1 else (fname, base, (fcount,)))
+            structured = np.fromfile(fh, dtype=np.dtype(dtype_spec), count=n_points)
+            return np.column_stack([structured[c].astype(np.float32) for c in xyz_names])
+
+    raise ValueError(f"Unsupported PCD DATA mode {data_mode!r} in {path}.")
+
+
 def load_point_cloud(path: Path) -> np.ndarray:
-    """Load a LiDAR scan (``.ply``, ``.npy``, ``.bin``, or ``.pcd`` via Open3D) as float32 ``(N, C)``."""
+    """Load a LiDAR scan (``.pcd``, ``.ply``, ``.npy``, or ``.bin``) as float32 ``(N, C)``."""
     suffix = path.suffix.lower()
     if suffix == ".npy":
         return np.asarray(np.load(path), dtype=np.float32)
@@ -96,6 +167,11 @@ def load_point_cloud(path: Path) -> np.ndarray:
             return _read_ply_numpy(path)
         except Exception:
             pass  # Fall through to open3d if exotic PLY layout
+    if suffix == ".pcd":
+        try:
+            return _read_pcd_numpy(path)
+        except Exception:
+            pass  # Fall through to open3d for binary_compressed PCD
 
     try:
         import open3d as o3d

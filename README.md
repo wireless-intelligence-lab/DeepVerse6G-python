@@ -1,127 +1,180 @@
-DeepVerse 6G: Python Data Generator
-===========================================================================
-Welcome to the python data generator repository for the **DeepVerse 6G** dataset. DeepVerse 6G is a framework designed to generate synthetic yet high-fidelity multi-modal sensing and communication datasets, tailored for 6G research and development involving digital twins.
+# DeepVerse 6G (`1.0 Beta`)
 
-This repository specifically contains the python scripts used to generate the multi-modal data using the scenario files presented in the main project website.
-The repository is also available via pypi and can be directly installed via `pip install deepverse`.
+Multi-modal digital twin dataset & high-fidelity wireless/radar physics simulation framework for 6G sensing and communication research.
 
-**Main Dataset Website:** [`https://deepverse6g.net/`](https://deepverse6g.net/)
+**Main Dataset Website:** [https://deepverse6g.net/](https://deepverse6g.net/)
 
-Features of DeepVerse 6G Framework
-----------------------------------
-* **High-Fidelity:** Leverages ray-tracing (via Remcom Wireless InSite) for realistic channel modeling.
-* **Multi-Modal:** Integrates communication channel data with sensing modalities (e.g., lidar, vision).
-* **Synthetic & Controllable:** Enables generation of diverse datasets tailored to specific research needs.
-* **Digital Twin Focused:** Designed to support research in digital twin applications for wireless systems.
+> **Versioning note:** DeepVerse `1.0.0b0` (branch `v1`) is a ground-up physics, performance, and API revision validated against real DeepSense 6G hardware measurements. The legacy `0.0.4a` alpha release remains permanently preserved at git tag [`v0.0.4a`](https://github.com/wireless-intelligence-lab/DeepVerse6G-python/releases/tag/v0.0.4a) and on branch `main`.
 
-Dataset Access
---------------
-The datasets using DeepVerse 6G dataset scenarios are generated with these scripts (including channel data, sensor data, etc.). The scenarios can be explored from the main website under the scenarios tab.
+---
 
-**Example Scenarios:**
-- Outdoor 1: https://deepverse6g.net/scenario/O1
-- Indoor 1: https://deepverse6g.net/scenario/I1
-- Carla Town 1: https://deepverse6g.net/scenario/Carla-Town1
-- Carla Town 5: https://deepverse6g.net/scenario/Carla-Town5
-- Digital Twin 1: https://deepverse6g.net/scenario/DT1
-  - Digital Twin to real world dataset: [DeepSense Scenario 1](https://www.deepsense6g.net/scenarios/scenario-1/)
-- Digital Twin 31: https://deepverse6g.net/scenario/DT31
-  - Digital Twin to real world dataset: [DeepSense Scenario 31](https://www.deepsense6g.net/scenarios/scenario-31/)
+## Highlights in `1.0 Beta`
 
-Generator Code (This Repository)
---------------------------------
-This repository provides the python scripts to reproduce or generate the DeepVerse 6G datasets.
+- **Hardware-Validated Physics:** Exact wavelength ($\lambda = c / f_0$), FMCW chirp repetition interval (`T_period` with idle/flyback break), consistent pre-steering delay filtering, independent radar carrier frequency (`77 GHz` on `60 GHz` ray-tracing geometry), explicit 3D `positions_lambda` + `phase_sign`, 5 element radiation patterns, hardware elevation combining (e.g., 16×4 UPA → 16 ports), and physical raw-IQ thermal AWGN / IF high-pass filter / LO phase noise.
+- **100× Faster Synthesis:** One-time `os.scandir` catalog (zero per-scene `glob`/`pandas`), chunked NumPy CPU + multi-threaded PyTorch CPU + NVIDIA CUDA GPU synthesis (~8 ms/scene for 4×256×250 FMCW radar on RTX 2080 SUPER).
+- **Built-In Radar DSP & Phase-Invariant Codebooks:** `range_angle_map`, `range_doppler_map`, Hann/Blackman windowing, MTI clutter suppression, 2D CA-CFAR, `DFTCodebook`, `MeasuredPatternCodebook`, and datasheet-accurate TI AWR2243 / AWR1843 presets.
+- **Zero-Boilerplate Lazy `Dataset`:** Instant `dv.open()` (works even with *no config file yet*), zero `tx`/`rx` clutter in single-BS/UE scenarios, zero-reload parameter sweeps (`cache_paths().sweep()`), one-line resumable sharded `.h5`/`.npz` exports, leak-free temporal splits, gap-aware sequence windows, and native PyTorch `DataLoader` support.
 
-**Installation:**
+---
 
-There are two primary ways to install the necessary Python code:
+## Installation
 
-1.  **From PyPI (Recommended for general users):**
-    This installs the latest stable release of the ``deepverse`` package directly from the Python Package Index.
+### 1. Standard Lightweight Install (NumPy / SciPy / Pydantic)
+Works everywhere with zero heavy dependencies:
+```bash
+pip install DeepVerse
+```
 
-        pip install deepverse
+### 2. Recommended: NVIDIA CUDA GPU Install (~100× faster radar synthesis)
+> On Windows and Linux, install CUDA-enabled PyTorch first (plain `pip install torch` on Windows installs CPU-only PyTorch), then install DeepVerse with HDF5 shard support:
+```bash
+pip install torch --index-url https://download.pytorch.org/whl/cu121
+pip install "DeepVerse[io]"
+```
 
-2.  **From this Repository (Recommended for developers or latest version):**
-    This method allows you to install the package directly from a cloned copy of this repository. This is useful for development, contributing, or accessing the absolute latest changes.
+### 3. Fast Multi-Threaded CPU Install (5× faster FMCW radar without a GPU)
+```bash
+pip install "DeepVerse[gpu,io]"
+```
 
-    a. Clone this repository:
+### 4. Developer / Editable Install from Source
+```bash
+git clone https://github.com/wireless-intelligence-lab/DeepVerse6G-python.git
+cd DeepVerse6G-python
+pip install -e ".[io,dev]"
+```
 
-           git clone https://github.com/wireless-intelligence-lab/DeepVerse6G-python.git
+---
 
-    b. Navigate into the cloned directory:
-       *(Note: The directory name is typically the repository name)*
+## 60-Second Quickstart
 
-           cd DeepVerse6G-python
+### Open Any Scenario (Works Even With No Config File)
+Download and extract any scenario from [deepverse6g.net](https://deepverse6g.net/) (e.g., `scenarios/DT31/`):
 
-    c. Install the package locally:
-       * For a standard install from the local source code:
+```python
+import deepverse as dv
 
-               pip install .
-       * For an "editable" install (recommended for development, where changes in your local source code are immediately reflected in the installed package without needing to reinstall):
+# Instant lazy open (<10 ms, zero eager compute) — works on raw .mat folders,
+# YAML/JSON/legacy config.m files, OR pre-exported sharded datasets:
+ds = dv.open("scenarios/DT31", radar="TI_AWR2243_SIMO", device="auto")
 
-               pip install -e .
+# Zero tx/rx boilerplate (defaults to monostatic BS 0 & UE 0):
+cube = ds.radar[100]          # (4, 1, 256, 250) complex FMCW IF cube
+ra   = ds.range_angle[100]    # (256, 64) Range-Angle power map
+rd   = ds.range_doppler[100]  # (256, 250) Range-Doppler power map
+H    = ds.comm[100]           # (N_rx, N_tx, K) OFDM MIMO channel
+beam = ds.best_beam[100]      # phase-invariant optimal beam index
+pts  = ds.lidar[100]          # (N_pts, 3+) LiDAR point cloud (pure NumPy)
+mob  = ds.mobility[100]       # moving object states at scene 100
+```
 
+### Soft In-Code Configuration → Hard Saved `config.yaml`
+```python
+ds = (
+    dv.open("scenarios/DT31", device="auto")
+    .with_radar("TI_AWR2243_SIMO", rotation=(0, 0, -90), enable_noise=True)
+    .with_comm(bs_antenna={"shape": (16, 4), "elevation_combining_weights": [0.5, 0.5, 0.5, 0.5]})
+    .with_codebook(dv.DFTCodebook(num_antennas=16, num_beams=64))
+    .with_dsp(n_angle_fft=64, mti=True)
+)
 
-**Setup: Scenario Files:**
+# Optionally persist this validated config to scenarios/DT31/param/config.yaml:
+ds.save_config()
+```
 
-1.  Select a scenario and download its associated files from the DeepVerse 6G website: (https://deepverse6g.net/)
-2.  Create a folder named `scenarios` in the root directory of this cloned repository (or another `scenarios` folder location to be specified in the parameter configuration).
-3.  Extract the downloaded scenario files into the `scenarios` folder.
+### One-Line Sharded Export & Zero-Compute Reload
+```python
+# Synthesize all scenes once into resumable sliceable shards (500 scenes/shard):
+ds.export("exports/dt31_awr2243", modalities=["range_angle", "best_beam"], shard_size=500)
+# Or export a single modality:
+ds.radar.export("exports/dt31_radar_iq", shard_size=500)
 
-Note: This manual step is required because the scenario files are large and the users can only pick/download the desired scenarios and modalities.
+# Re-open with the exact same API — zero re-synthesis during ML training:
+ds_fast = dv.open("exports/dt31_awr2243")
+```
 
-**Usage:**
+### Rapid Antenna / Parameter Sweeps (Zero `.mat` Reloads)
+```python
+sub = ds[0:200].cache_paths()  # Pin raw global-frame Paths in RAM once
+for rot, view in sub.sweep("radar.rx_antenna.rotation", [(0, 0, -45), (0, 0, -90)]):
+    ra_maps = view.range_angle.compute()
+```
 
-The primary steps involve configuring parameters and calling the generation functions provided by the `deepverse` package.
+### Leak-Free Splits, Sequence Windowing & PyTorch `DataLoader`
+```python
+# Contiguous temporal split with 10-frame buffer gap (prevents adjacent-frame leakage):
+train, val, test = ds_fast.split((0.7, 0.15, 0.15), strategy="temporal", gap=10)
 
-1.  **Detailed Configuration & Generation:**
-    Please refer to the official documentation for comprehensive instructions on configuring parameters and initiating dataset generation:
-    * [Starting with DeepVerse6G](https://deepverse6g.net/documentation)
+# Gap-aware sequence windows (past 5 Range-Angle maps -> next-frame best beam):
+seq = train.window(history=5, horizon=1, inputs=["range_angle"], targets=["best_beam"])
+loader = seq.dataloader(batch_size=32, shuffle=True, num_workers=0)
 
-2.  **Basic Example (Illustrative):**
+for batch in loader:
+    x_ra, y_beam = batch["range_angle"], batch["best_beam"]  # (32, 5, 256, 64), (32,)
+```
 
-        import deepverse as dv
-  
-        # Load configuration
-        # Example config files are available for each scenario on their page, please set the file path accordingly.
-        config_path = "../params/config.m"
-        param_manager = dv.ParameterManager(config_path)
-    
-        # Set path to scenario files and selected scenario
-        # The following path needs to be updated as the `scenario` folder mentioned in the `Setup: Scenario Files` step above.
-        param_manager.params['dataset_folder'] = r'D:\DeepVerse\scenarios'
-        param_manager.params['scenario'] = 'Town01-Carla'
-  
-        # Run generation
-        # dataset = dv.Dataset(param_manager)
+### Multi-BS / Multi-UE Scenarios
+```python
+ds_bs2 = ds.select(bs=1, ue=3)                # Bind BS 1 -> UE 3 once (0-based)
+ds_bis = ds.select(radar_link=(0, 1))         # Bistatic radar: BS 0 Tx -> BS 1 Rx
+```
 
+---
 
-License & Citation
-------------------
-The code in this repository is licensed under the [`Attribution-NonCommercial-ShareAlike 4.0 International`](https://creativecommons.org/licenses/by-nc-sa/4.0/).
+## Command-Line Interface (`deepverse`)
 
-If you use the DeepVerse 6G dataset, the generation framework, or these scripts (or any modified part of them) in your research or work, please cite the following:
+```bash
+# Inspect any scenario folder, packed store, or exported dataset:
+deepverse info scenarios/DT31
 
-1.  **The DeepVerse 6G Paper:**
-    U. Demirhan, A. Taha, S. Jiang, and A. Alkhateeb "DeepVerse 6G: A Dataset Generation Framework for Multi-Modal Sensing and Communication Digital Twins," *preprint*, Feb. 2025.
+# Generate a validated param/config.yaml (add -i for guided interactive setup):
+deepverse init scenarios/DT31 --preset TI_AWR2243_SIMO --rotation 0 0 -90
 
-    *BibTeX:*
+# Optional: pack raw per-scene .mat files into compact sliceable CSR shards (~2x smaller):
+deepverse pack scenarios/DT31 packed/DT31 --shard-size 500
 
-        @article{DeepVerse,
-          author  = {Demirhan, U. and Taha, A. and Jiang, S. and Alkhateeb, A.},
-          title   = {{DeepVerse 6G}: A Dataset Generation Framework for Multi-Modal Sensing and Communication Digital Twins},
-          journal = {preprint},
-          year    = {2025},
-          month   = {Feb}
-        }
+# One-command GPU/CPU synthesis & resumable sharded export:
+deepverse export scenarios/DT31 exports/dt31_isac -m range_angle best_beam --radar TI_AWR2243_SIMO
+```
 
-2.  **The Ray-Tracing Software used for the Scenarios:**
-    Remcom, Wireless InSite: https://www.remcom.com/wireless-insite
+---
 
-    *BibTeX:*
+## Example Scenarios
 
-        @article{Remcom,
-          author = {Remcom},
-          title  = {{Wireless InSite}},
-          note   = {\url{https://www.remcom.com/wireless-insite}}
-        }
+Explore and download scenarios from [https://deepverse6g.net/](https://deepverse6g.net/):
+- **Outdoor 1 (O1):** https://deepverse6g.net/scenario/O1
+- **Indoor 1 (I1):** https://deepverse6g.net/scenario/I1
+- **Carla Town 1:** https://deepverse6g.net/scenario/Carla-Town1
+- **Carla Town 5:** https://deepverse6g.net/scenario/Carla-Town5
+- **Digital Twin 1 (DT1):** https://deepverse6g.net/scenario/DT1 ↔ [DeepSense Scenario 1](https://www.deepsense6g.net/scenarios/scenario-1/)
+- **Digital Twin 31 (DT31):** https://deepverse6g.net/scenario/DT31 ↔ [DeepSense Scenario 31](https://www.deepsense6g.net/scenarios/scenario-31/)
+
+---
+
+## License & Citation
+
+This repository is licensed under [`Attribution-NonCommercial-ShareAlike 4.0 International`](https://creativecommons.org/licenses/by-nc-sa/4.0/) (see [LICENSE.md](LICENSE.md)).
+
+If you use the DeepVerse 6G dataset or framework in your research, please cite:
+
+1. **DeepVerse 6G Paper:**
+   U. Demirhan, A. Taha, S. Jiang, and A. Alkhateeb, "DeepVerse 6G: A Dataset Generation Framework for Multi-Modal Sensing and Communication Digital Twins," *preprint*, Feb. 2025.
+   ```bibtex
+   @article{DeepVerse,
+     author  = {Demirhan, U. and Taha, A. and Jiang, S. and Alkhateeb, A.},
+     title   = {{DeepVerse 6G}: A Dataset Generation Framework for Multi-Modal Sensing and Communication Digital Twins},
+     journal = {preprint},
+     year    = {2025},
+     month   = {Feb}
+   }
+   ```
+
+2. **Ray-Tracing Software:**
+   Remcom, Wireless InSite: https://www.remcom.com/wireless-insite
+   ```bibtex
+   @article{Remcom,
+     author = {Remcom},
+     title  = {{Wireless InSite}},
+     note   = {\url{https://www.remcom.com/wireless-insite}}
+   }
+   ```
