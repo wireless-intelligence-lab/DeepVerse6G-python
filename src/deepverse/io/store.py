@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from collections import OrderedDict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict
@@ -156,6 +157,10 @@ def _pack_link_arrays(items: list[LinkData]) -> dict[str, np.ndarray]:
     }
 
 
+def _unique_tmp_path(target: Path) -> Path:
+    return target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+
+
 def _write_shard_h5(
     shard_path: Path,
     link_payloads: dict[str, dict[str, np.ndarray]],
@@ -163,7 +168,7 @@ def _write_shard_h5(
 ) -> None:
     import h5py
 
-    tmp_path = shard_path.with_suffix(shard_path.suffix + ".tmp")
+    tmp_path = _unique_tmp_path(shard_path)
     with h5py.File(tmp_path, "w") as h5f:
         for lkey, arrays in link_payloads.items():
             grp = h5f.create_group(lkey)
@@ -186,7 +191,7 @@ def _write_shard_npz(
     shard_path: Path,
     link_payloads: dict[str, dict[str, np.ndarray]],
 ) -> None:
-    tmp_path = shard_path.with_suffix(shard_path.suffix + ".tmp")
+    tmp_path = _unique_tmp_path(shard_path)
     flat: dict[str, np.ndarray] = {}
     for lkey, arrays in link_payloads.items():
         for name, arr in arrays.items():
@@ -197,7 +202,7 @@ def _write_shard_npz(
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp = _unique_tmp_path(path)
     tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     os.replace(tmp, path)
 
@@ -268,10 +273,14 @@ def pack_scenario(
 
     if links is None:
         target_links: list[tuple[LinkType, int, int]] = []
-        num_bs = len(catalog.bs_ids_1based) or catalog.wireless_params.num_bs
-        for tx in range(num_bs):
-            for rx in range(num_bs):
-                if catalog.bs_bs_mat_path(target_scenes[0], tx).is_file():
+        bs_indices = (
+            [bs1 - 1 for bs1 in catalog.bs_ids_1based]
+            if catalog.bs_ids_1based
+            else list(range(catalog.wireless_params.num_bs))
+        )
+        for tx in bs_indices:
+            if catalog.bs_bs_mat_path(target_scenes[0], tx).is_file():
+                for rx in bs_indices:
                     target_links.append(("bs-bs", tx, rx))
             for ue in range(catalog.num_ue_estimate):
                 target_links.append(("bs-ue", tx, ue))
@@ -462,6 +471,30 @@ class ShardedPathStore:
         self._link_cache_maxsize = max(0, int(link_cache_maxsize))
         self._link_cache: OrderedDict[tuple[LinkType, int, int, int, int | None], LinkData] = OrderedDict()
         self._lock = Lock()
+        self._pid: int = os.getpid()
+
+    def _ensure_pid(self) -> None:
+        """Drop inherited HDF5 handles after os.fork() so child processes reopen cleanly."""
+        cur_pid = os.getpid()
+        if cur_pid != self._pid:
+            self._shard_cache = OrderedDict()
+            self._meta_cache = {}
+            self._link_cache = OrderedDict()
+            self._pid = cur_pid
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {
+            "store_dir": self.store_dir,
+            "_shard_cache_size": self._shard_cache_size,
+            "_link_cache_maxsize": self._link_cache_maxsize,
+        }
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__init__(
+            state["store_dir"],
+            shard_cache_size=state["_shard_cache_size"],
+            link_cache_maxsize=state["_link_cache_maxsize"],
+        )
 
     def close(self) -> None:
         """Close any cached HDF5 file handles."""
@@ -483,6 +516,7 @@ class ShardedPathStore:
         self.close()
 
     def _get_shard_locked(self, filename: str) -> Any:
+        self._ensure_pid()
         cached = self._shard_cache.get(filename)
         if cached is not None:
             self._shard_cache.move_to_end(filename)

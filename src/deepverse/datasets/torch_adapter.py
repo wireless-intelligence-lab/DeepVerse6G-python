@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Callable, Literal, Sequence
+from collections import OrderedDict
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 import numpy as np
 
@@ -21,6 +22,7 @@ def compute_leak_free_splits(
     """Partition ``range(n_samples)`` into contiguous non-overlapping splits with a buffer ``gap``.
 
     Prevents adjacent correlated frames from leaking across train/val/test boundaries.
+    Guarantees every split has count >= 1 and exact total ``n_samples - gap * (len(ratios) - 1)``.
     """
     if n_samples < 0:
         raise ValueError(f"n_samples must be >= 0, got {n_samples}.")
@@ -37,12 +39,22 @@ def compute_leak_free_splits(
         )
 
     weight_sum = float(sum(ratios))
-    norm_ratios = [r / weight_sum for r in ratios]
+    exact = [usable * (r / weight_sum) for r in ratios]
+    counts = [max(1, int(np.floor(x))) for x in exact]
 
-    counts = [max(1, int(np.floor(usable * r))) for r in norm_ratios]
-    # Distribute remainder to the first split (typically train)
-    remainder = usable - sum(counts)
-    counts[0] += remainder
+    # Balance rounding deficit/surplus while strictly preserving counts[i] >= 1
+    diff = usable - sum(counts)
+    if diff > 0:
+        # Largest-remainder allocation (ties favor earlier splits like train)
+        remainders = [(exact[i] - np.floor(exact[i]), -i, i) for i in range(len(counts))]
+        remainders.sort(reverse=True)
+        for k in range(diff):
+            counts[remainders[k % len(counts)][2]] += 1
+    elif diff < 0:
+        # Subtract 1 at a time from the largest split with count > 1
+        for _ in range(-diff):
+            best_i = max((i for i, c in enumerate(counts) if c > 1), key=lambda i: (counts[i], -i))
+            counts[best_i] -= 1
 
     splits: list[list[int]] = []
     cursor = 0
@@ -53,7 +65,7 @@ def compute_leak_free_splits(
 
 
 class WindowedDataset:
-    """Lazy, gap-aware sequence window view over a ``Dataset``.
+    """Lazy, gap-aware sequence window view over a ``Dataset`` with bounded frame caching.
 
     For each valid starting index ``t``:
     - ``inputs`` are stacked over ``[t, t+1, ..., t+history-1]`` -> shape ``(history, ...)``
@@ -75,6 +87,7 @@ class WindowedDataset:
         require_contiguous: bool = True,
         max_scene_step: int = 1,
         transform: Callable[[dict[str, Any]], Any] | None = None,
+        cache_size: int | None = None,
     ) -> None:
         if history < 1:
             raise ValueError(f"history must be >= 1, got {history}.")
@@ -92,6 +105,10 @@ class WindowedDataset:
         self.require_contiguous = bool(require_contiguous)
         self.max_scene_step = int(max_scene_step)
         self.transform = transform
+        self._cache_size = (
+            max(16, 4 * self.history) if cache_size is None else max(0, int(cache_size))
+        )
+        self._frame_cache: OrderedDict[tuple[str, int], Any] = OrderedDict()
 
         span = self.history - 1 + self.horizon
         scene_ids = dataset.scene_ids
@@ -111,6 +128,26 @@ class WindowedDataset:
 
         self._valid_starts: list[int] = valid_starts
 
+    def __getstate__(self) -> dict[str, Any]:
+        state = dict(self.__dict__)
+        state["_frame_cache"] = OrderedDict()
+        return state
+
+    def _get_cached_frame(self, mod: str, pos_idx: int) -> Any:
+        if self._cache_size <= 0:
+            return self.dataset.get_modality_item(mod, pos_idx)
+        key = (mod, pos_idx)
+        cached = self._frame_cache.get(key)
+        if cached is not None:
+            self._frame_cache.move_to_end(key)
+            return cached
+        val = self.dataset.get_modality_item(mod, pos_idx)
+        self._frame_cache[key] = val
+        self._frame_cache.move_to_end(key)
+        while len(self._frame_cache) > self._cache_size:
+            self._frame_cache.popitem(last=False)
+        return val
+
     def __len__(self) -> int:
         return len(self._valid_starts)
 
@@ -126,11 +163,11 @@ class WindowedDataset:
 
         sample: dict[str, Any] = {}
         for mod in self.inputs:
-            frames = [self.dataset.get_modality_item(mod, i) for i in hist_indices]
+            frames = [self._get_cached_frame(mod, i) for i in hist_indices]
             sample[mod] = np.stack(frames, axis=0)
         for mod in self.targets:
             key = mod if mod not in sample else f"target_{mod}"
-            sample[key] = self.dataset.get_modality_item(mod, target_idx)
+            sample[key] = self._get_cached_frame(mod, target_idx)
 
         sample["scene_ids"] = np.array(
             [self.dataset.scene_ids[i] for i in hist_indices], dtype=np.int64
@@ -157,7 +194,9 @@ class WindowedDataset:
         num_workers: int = 0,
         pin_memory: bool = False,
         drop_last: bool = False,
+        collate_fn: Callable[[list[Any]], Any] | None = None,
         transform: Callable[[dict[str, Any]], Any] | None = None,
+        **dataloader_kwargs: Any,
     ) -> Any:
         """Return a ready-to-iterate ``torch.utils.data.DataLoader`` over sequence windows."""
         torch = require_torch()
@@ -169,6 +208,8 @@ class WindowedDataset:
             num_workers=num_workers,
             pin_memory=pin_memory,
             drop_last=drop_last,
+            collate_fn=collate_fn,
+            **dataloader_kwargs,
         )
 
 
@@ -177,6 +218,8 @@ def _convert_sample_to_torch(sample: dict[str, Any], torch: Any) -> dict[str, An
     for k, v in sample.items():
         if isinstance(v, np.ndarray):
             out[k] = torch.from_numpy(np.ascontiguousarray(v))
+        elif isinstance(v, (bool, np.bool_)):
+            out[k] = torch.tensor(bool(v), dtype=torch.bool)
         elif isinstance(v, (int, np.integer)):
             out[k] = torch.tensor(int(v), dtype=torch.long)
         elif isinstance(v, (float, np.floating)):
@@ -186,20 +229,38 @@ def _convert_sample_to_torch(sample: dict[str, Any], torch: Any) -> dict[str, An
     return out
 
 
-def _build_torch_wrapper(
+_TORCH_DATASET_CLS: type | None = None
+
+
+def _reconstruct_torch_dataset(
     source: Any,
-    *,
-    modalities: Sequence[str] | None,
-    transform: Callable[[dict[str, Any]], Any] | None = None,
+    modalities: tuple[str, ...] | None,
+    transform: Callable[[dict[str, Any]], Any] | None,
 ) -> Any:
-    """Dynamically subclass ``torch.utils.data.Dataset`` without importing torch at module import."""
+    return _build_torch_wrapper(source, modalities=modalities, transform=transform)
+
+
+def _get_torch_dataset_cls() -> type:
+    """Lazily create a picklable ``torch.utils.data.Dataset`` subclass without top-level torch import."""
+    global _TORCH_DATASET_CLS
+    if _TORCH_DATASET_CLS is not None:
+        return _TORCH_DATASET_CLS
+
     torch = require_torch()
 
-    class _DeepVerseTorchDataset(torch.utils.data.Dataset):
-        def __init__(self) -> None:
+    class DeepVerseTorchDataset(torch.utils.data.Dataset):
+        def __init__(
+            self,
+            source: Any,
+            modalities: Sequence[str] | None,
+            transform: Callable[[dict[str, Any]], Any] | None = None,
+        ) -> None:
             self._source = source
             self._modalities = None if modalities is None else tuple(modalities)
             self._transform = transform
+
+        def __reduce__(self) -> tuple[Any, tuple[Any, ...]]:
+            return (_reconstruct_torch_dataset, (self._source, self._modalities, self._transform))
 
         def __len__(self) -> int:
             return len(self._source)
@@ -218,7 +279,19 @@ def _build_torch_wrapper(
                 return self._transform(item)
             return item
 
-    return _DeepVerseTorchDataset()
+    _TORCH_DATASET_CLS = DeepVerseTorchDataset
+    return _TORCH_DATASET_CLS
+
+
+def _build_torch_wrapper(
+    source: Any,
+    *,
+    modalities: Sequence[str] | None,
+    transform: Callable[[dict[str, Any]], Any] | None = None,
+) -> Any:
+    """Instantiate a picklable ``torch.utils.data.Dataset`` wrapper (spawn & fork safe)."""
+    cls = _get_torch_dataset_cls()
+    return cls(source, modalities, transform)
 
 
 def make_torch_dataset(

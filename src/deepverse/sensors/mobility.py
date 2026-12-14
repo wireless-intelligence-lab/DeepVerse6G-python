@@ -75,6 +75,27 @@ class MobilityLoader:
     def available(self) -> bool:
         return self._mat_path is not None and self._mat_path.is_file()
 
+    def __getstate__(self) -> dict[str, Any]:
+        return {"catalog": self.catalog, "_mat_path": self._mat_path}
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.catalog = state["catalog"]
+        self._mat_path = state["_mat_path"]
+        self._lock = Lock()
+        self._loaded = False
+        self._object_ids = np.empty(0, dtype=np.int64)
+        self._scene_indices = np.empty(0, dtype=np.int64)
+        self._type_indices = np.empty(0, dtype=np.int32)
+        self._type_names = []
+        self._positions = np.empty((0, 3), dtype=np.float64)
+        self._velocities = np.empty((0, 3), dtype=np.float64)
+        self._rotations = np.empty((0, 3), dtype=np.float64)
+        self._dimensions = np.empty((0, 3), dtype=np.float64)
+        self._extras = {}
+        self._scene_slices = {}
+        self._object_rows = {}
+        self._obj_scene_row = {}
+
     def _ensure_loaded(self) -> None:
         if self._loaded:
             return
@@ -113,9 +134,14 @@ class MobilityLoader:
             obj_rows_list: dict[int, list[int]] = {}
             obj_scene_row: dict[tuple[int, int], int] = {}
 
+            # Align scene keys with catalog.scene_ids when lengths match (e.g. non-0-based scene IDs)
+            cat_sids = self.catalog.scene_ids
+            use_cat_sids = len(cat_sids) == len(raw_scenes) and len(cat_sids) > 0
+
             for t, sample in enumerate(raw_scenes):
                 if not isinstance(sample, dict):
                     continue
+                sid = int(cat_sids[t]) if use_cat_sids else t
                 objs = sample.get("objects", [])
                 if isinstance(objs, dict):
                     objs = [objs]
@@ -137,7 +163,7 @@ class MobilityLoader:
                         type_names.append(type_name)
 
                     oids.append(oid)
-                    sidxs.append(t)
+                    sidxs.append(sid)
                     tidxs.append(t_i)
                     positions.append(_as_vec3(obj.get("location", obj.get("position"))))
                     velocities.append(_as_vec3(obj.get("velocity")))
@@ -150,9 +176,9 @@ class MobilityLoader:
                         extras[row] = extra
 
                     obj_rows_list.setdefault(oid, []).append(row)
-                    obj_scene_row[(oid, t)] = row
+                    obj_scene_row[(oid, sid)] = row
 
-                scene_slices[t] = (start_row, len(oids))
+                scene_slices[sid] = (start_row, len(oids))
 
             if oids:
                 self._object_ids = np.asarray(oids, dtype=np.int64)

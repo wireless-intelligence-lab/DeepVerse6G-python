@@ -181,6 +181,23 @@ class MatPathReader:
             self._cache.clear()
             self._tx_loc_cache.clear()
 
+    def __getstate__(self) -> dict[str, object]:
+        return {
+            "catalog": self.catalog,
+            "carrier_freq": self.carrier_freq,
+            "power_normalization_db": self.power_normalization_db,
+            "_cache_maxsize": self._cache_maxsize,
+        }
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        self.catalog = state["catalog"]  # type: ignore[assignment]
+        self.carrier_freq = float(state["carrier_freq"])  # type: ignore[arg-type]
+        self.power_normalization_db = float(state["power_normalization_db"])  # type: ignore[arg-type]
+        self._cache_maxsize = int(state["_cache_maxsize"])  # type: ignore[arg-type]
+        self._cache = OrderedDict()
+        self._tx_loc_cache = {}
+        self._lock = Lock()
+
     def _cache_get(
         self, key: tuple[LinkType, int, int, int, int | None]
     ) -> LinkData | None:
