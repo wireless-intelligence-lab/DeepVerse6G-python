@@ -1,25 +1,26 @@
 """Vectorized, memory-bounded FMCW radar waveform and MIMO channel generator for DeepVerse.
 
-Fixes legacy 0.x Bugs #2, #3, #4, #6, and the RAM blowup in Bug #9:
+Fixes legacy 0.x Bugs #2, #3, #4, #6, and Bug #9:
 - Bug #2: Slow-time chirp starts use ``T_period`` (active chirp + idle/flyback pause),
   not ``T_chirp``. Setting ``t_period=None`` cleanly defaults to non-stop ``T_period = T_chirp``.
 - Bug #3: Delay cutoff ``tau < T_chirp`` (and optional power pruning / top-K) is applied
   to ``Paths`` *before* computing Tx/Rx steering vectors, eliminating shape mismatches.
 - Bug #4: Explicit radar ``carrier_freq`` (``f_0``) independent of comm ray-tracing frequency.
 - Bug #6: Optional raw-IQ RF impairments (thermal AWGN, IF HPF, LO phase noise, ADC quantization).
-- Bug #9 (RAM): Accumulates ``S_IF = sum_b A_b @ W_b`` over path chunks instead of materializing
-  a ``(P, N_chirps * N_samples)`` matrix.
+- Bug #9: Accumulates ``S_IF = sum_b A_b @ W_b`` over path chunks on NumPy CPU or
+  PyTorch CPU/CUDA (with double-precision wrapped phase -> complex64/128 GEMM).
 """
 
 from __future__ import annotations
 
 import warnings
-from typing import Literal
+from typing import Any, Literal, Sequence
 
 import numpy as np
 
 from ..config.schema import FMCWConfig, RFImpairmentsConfig
 from ..physics.antenna import Antenna
+from ..physics.backend import BackendName, require_torch, resolve_backend_and_device
 from ..physics.constants import SPEED_OF_LIGHT
 from ..physics.impairments import apply_rf_impairments
 from ..physics.paths import Paths
@@ -133,22 +134,9 @@ class FMCWWaveform:
         slow_time_offset: float = 0.0,
         slow_time_scale: float = 1.0,
     ) -> np.ndarray:
-        """Synthesize baseband IF waveforms for a chunk of ``B`` pre-filtered paths.
+        """Synthesize baseband IF waveforms for a chunk of ``B`` pre-filtered paths on NumPy CPU.
 
-        Parameters
-        ----------
-        amplitudes, toa, doppler_vel, doppler_acc : np.ndarray
-            1D arrays of length ``B`` (already filtered to ``toa < T_chirp``).
-        slow_time_offset : float
-            Additional slow-time start offset in seconds (used for TDM-MIMO Tx interleaving).
-        slow_time_scale : float
-            Multiplier on ``T_period`` between consecutive chirps of the same Tx (e.g., ``N_tx``
-            for TDM-MIMO where each Tx fires once every ``N_tx * T_period``).
-
-        Returns
-        -------
-        np.ndarray
-            Complex IF waveform matrix of shape ``(B, N_chirps * N_samples)``.
+        Returns complex IF waveform matrix of shape ``(B, N_chirps * N_samples)``.
         """
         n_c = self.n_chirps
         n_s = self.n_samples_per_chirp
@@ -165,26 +153,27 @@ class FMCWWaveform:
         a_d = np.asarray(doppler_acc, dtype=np.float64).reshape(-1, 1)
 
         # Time-varying propagation delay: tau(t) = tau0 + (v_d * t + 0.5 * a_d * t^2) / c
-        tau_t = tau0 + (v_d * t_full + 0.5 * a_d * (t_full ** 2)) / SPEED_OF_LIGHT
+        tau_t = tau0 + (v_d * t_full) / SPEED_OF_LIGHT
+        if np.any(a_d != 0.0):
+            tau_t = tau_t + (0.5 * a_d * (t_full ** 2)) / SPEED_OF_LIGHT
 
         # Active chirp echo window: echo arrives after t_fast >= tau0
         in_curr_chirp = t_fast >= tau0
-        # Spillover from previous chirp (only possible for chirp_idx > 0 and when tau0 > T_pause)
-        in_prev_chirp = (chirp_idx > 0) & (t_fast < (tau0 - self.t_pause))
 
         # Baseband dechirped IF signal (mixer s_TX * s_RX*):
         # phase = 2*pi * (S * tau(t) * t_fast + (f_0 - 0.5 * S * tau(t)) * tau(t))
         slope = self.chirp_slope
         f0 = self.carrier_freq
-        phase1 = 2.0 * np.pi * (slope * tau_t * t_fast + (f0 - 0.5 * slope * tau_t) * tau_t)
+        phase1 = 2.0 * np.pi * (tau_t * (slope * t_fast + f0 - 0.5 * slope * tau_t))
         sig = np.exp(1j * phase1) * in_curr_chirp
 
-        if np.any(in_prev_chirp):
-            tau_prev = tau_t - self.t_period
-            phase2 = 2.0 * np.pi * (
-                slope * tau_prev * t_fast + (f0 - 0.5 * slope * tau_prev) * tau_prev
-            )
-            sig = sig + np.exp(1j * phase2) * in_prev_chirp
+        # Spillover from previous chirp (only possible when chirp_idx > 0 and max(tau0) > T_pause)
+        if n_c > 1 and float(np.max(tau0)) > self.t_pause:
+            in_prev_chirp = (chirp_idx > 0) & (t_fast < (tau0 - self.t_pause))
+            if np.any(in_prev_chirp):
+                tau_prev = tau_t - self.t_period
+                phase2 = 2.0 * np.pi * (tau_prev * (slope * t_fast + f0 - 0.5 * slope * tau_prev))
+                sig = sig + np.exp(1j * phase2) * in_prev_chirp
 
         # Conjugate path gain consistent with s_TX * s_RX* mixing
         return np.conj(a) * sig
@@ -200,7 +189,7 @@ class FMCWWaveform:
 
 
 class RadarChannel:
-    """Chunked FMCW MIMO/SIMO radar channel synthesizer."""
+    """Chunked FMCW MIMO/SIMO radar channel synthesizer (NumPy CPU or PyTorch CPU/CUDA)."""
 
     def __init__(
         self,
@@ -211,21 +200,31 @@ class RadarChannel:
         impairments: RFImpairmentsConfig | None = None,
         min_path_power_db_rel: float | None = None,
         max_num_paths: int | None = None,
-        chunk_size: int = 2048,
+        chunk_size: int | None = None,
         dtype: Literal["complex64", "complex128"] = "complex128",
+        device: str = "cpu",
+        backend: BackendName = "auto",
     ) -> None:
-        if chunk_size < 1:
-            raise ValueError(f"chunk_size must be >= 1, got {chunk_size}.")
+        self.backend, self.device = resolve_backend_and_device(device=device, backend=backend)
+        default_chunk = 512 if self.backend == "torch" else 2048
+        resolved_chunk = default_chunk if chunk_size is None else int(chunk_size)
+        if resolved_chunk < 1:
+            raise ValueError(f"chunk_size must be >= 1, got {resolved_chunk}.")
+
         self.tx_antenna = tx_antenna
         self.rx_antenna = rx_antenna
         self.waveform = waveform
         self.impairments = impairments
         self.min_path_power_db_rel = min_path_power_db_rel
         self.max_num_paths = max_num_paths
-        self.chunk_size = int(chunk_size)
+        self.chunk_size = resolved_chunk
+        self.dtype_name: Literal["complex64", "complex128"] = dtype
         self.dtype = np.complex64 if dtype == "complex64" else np.complex128
         self.coeffs: np.ndarray | None = None
         self.last_num_paths: int = 0
+
+        # Cached PyTorch time grids (populated lazily on first torch call)
+        self._torch_cache: dict[tuple[float, float], tuple[Any, Any, Any]] = {}
 
     def _resolve_active_tx_indices(self) -> np.ndarray:
         n_tx = self.tx_antenna.num_ports
@@ -241,75 +240,201 @@ class RadarChannel:
             raise ValueError("active_tx_mask must have at least one active Tx port.")
         return idx
 
-    def generate(
+    def _prepare_filtered_paths(
         self,
         paths: Paths,
         *,
-        rng: np.random.Generator | None = None,
-        warn_freq_mismatch: bool = True,
-    ) -> np.ndarray:
-        """Synthesize the FMCW radar IF cube for ``paths``.
-
-        Parameters
-        ----------
-        paths : Paths
-            Either raw global-frame ``Paths`` (``antenna_applied=False``, in which case
-            ``paths.apply_antennas(tx_antenna, rx_antenna)`` is called non-mutatingly)
-            or pre-transformed local-frame ``Paths`` (``antenna_applied=True``).
-        rng : np.random.Generator | None
-            Optional RNG passed to RF impairments (thermal noise / LO phase noise).
-        warn_freq_mismatch : bool
-            Emit a ``UserWarning`` if ``paths.carrier_freq`` differs from ``waveform.carrier_freq``
-            by more than 1% (common when reusing 60 GHz ray-tracing geometry for 77 GHz radar).
-
-        Returns
-        -------
-        np.ndarray
-            Complex radar IF cube with shape ``(N_rx_ports, N_tx_active, N_samples, N_chirps)``.
-        """
-        if warn_freq_mismatch and abs(paths.carrier_freq - self.waveform.carrier_freq) / self.waveform.carrier_freq > 0.01:
+        warn_freq_mismatch: bool,
+    ) -> Paths:
+        if (
+            warn_freq_mismatch
+            and abs(paths.carrier_freq - self.waveform.carrier_freq) / self.waveform.carrier_freq > 0.01
+        ):
             warnings.warn(
                 f"Radar waveform carrier_freq ({self.waveform.carrier_freq/1e9:.3g} GHz) differs "
                 f"from ray-tracing paths carrier_freq ({paths.carrier_freq/1e9:.3g} GHz). "
                 "Geometric delays/angles/Doppler are evaluated at waveform.carrier_freq while "
                 "path powers remain from the ray-tracing frequency.",
                 UserWarning,
-                stacklevel=2,
+                stacklevel=3,
             )
 
-        # 1. Apply antenna rotations, FoV, and radiation patterns (non-mutating if raw paths)
         local_paths = (
             paths
             if paths.antenna_applied
             else paths.apply_antennas(self.tx_antenna, self.rx_antenna)
         )
 
-        # 2. Bug #3 fix: filter out-of-window delays & prune weak paths BEFORE steering synthesis
-        #    Cutoff is adc_start_time + T_chirp so any path with delay beyond the sampling window
-        #    is cleanly excluded from both array responses and waveform generation.
+        # Bug #3 fix: filter out-of-window delays & prune weak paths BEFORE steering synthesis
         max_delay = self.waveform.adc_start_time + self.waveform.t_chirp
         filtered = local_paths.filter_delay(max_toa=max_delay, min_toa=0.0)
         if self.min_path_power_db_rel is not None:
             filtered = filtered.prune_by_power(self.min_path_power_db_rel)
         if self.max_num_paths is not None:
             filtered = filtered.top_k(self.max_num_paths)
+        return filtered
 
-        self.last_num_paths = filtered.num_paths
+    def _get_torch_time_grids(
+        self,
+        slow_time_offset: float,
+        slow_time_scale: float,
+    ) -> tuple[Any, Any, Any]:
+        """Cache ``(t_full, t_fast, is_gt_first_chirp)`` on the target PyTorch device."""
+        key = (float(slow_time_offset), float(slow_time_scale))
+        cached = self._torch_cache.get(key)
+        if cached is not None:
+            return cached
 
+        torch = require_torch()
+        dev = torch.device(self.device)
+        n_c = self.waveform.n_chirps
+        n_s = self.waveform.n_samples_per_chirp
+        total_t = n_c * n_s
+
+        t_slow = self.waveform.time_slow * slow_time_scale + slow_time_offset
+        t_full_np = (t_slow[:, None] + self.waveform.time_fast[None, :]).reshape(1, total_t)
+        t_fast_np = np.broadcast_to(self.waveform.time_fast[None, :], (n_c, n_s)).reshape(1, total_t)
+        gt_first_np = (np.repeat(np.arange(n_c), n_s) > 0).reshape(1, total_t)
+
+        t_full = torch.as_tensor(t_full_np, dtype=torch.float64, device=dev)
+        t_fast = torch.as_tensor(t_fast_np, dtype=torch.float64, device=dev)
+        gt_first = torch.as_tensor(gt_first_np, dtype=torch.bool, device=dev)
+        self._torch_cache[key] = (t_full, t_fast, gt_first)
+        return t_full, t_fast, gt_first
+
+    def _synthesize_chunk_torch(
+        self,
+        tau0_np: np.ndarray,
+        v_d_np: np.ndarray,
+        a_d_np: np.ndarray,
+        *,
+        slow_time_offset: float = 0.0,
+        slow_time_scale: float = 1.0,
+    ) -> Any:
+        """Synthesize unit-amplitude IF waveforms ``(B, T)`` on PyTorch CPU/CUDA.
+
+        Computes time-varying delay and fractional phase cycles in ``float64`` (eliminating
+        float32 phase cancellation at 77 GHz) before generating ``complex64`` or ``complex128``
+        phasors via fused ``torch.polar`` for high-throughput cuBLAS/MKL GEMM.
+        """
+        torch = require_torch()
+        dev = torch.device(self.device)
+        real_dtype = torch.float32 if self.dtype_name == "complex64" else torch.float64
+
+        t_full, t_fast, gt_first = self._get_torch_time_grids(slow_time_offset, slow_time_scale)
+        tau0 = torch.as_tensor(tau0_np, dtype=torch.float64, device=dev).reshape(-1, 1)
+        v_d = torch.as_tensor(v_d_np, dtype=torch.float64, device=dev).reshape(-1, 1)
+        a_d = torch.as_tensor(a_d_np, dtype=torch.float64, device=dev).reshape(-1, 1)
+
+        inv_c = 1.0 / SPEED_OF_LIGHT
+        tau_t = tau0 + (v_d * inv_c) * t_full
+        if bool(torch.any(a_d != 0.0)):
+            tau_t = tau_t + (0.5 * inv_c * a_d) * (t_full * t_full)
+
+        slope = self.waveform.chirp_slope
+        f0 = self.waveform.carrier_freq
+
+        # Exact float64 phase: wrap fractional cycles only when downcasting to float32
+        cycles1 = tau_t * (slope * t_fast + f0 - 0.5 * slope * tau_t)
+        if real_dtype == torch.float32:
+            phase1 = (2.0 * np.pi * (cycles1 - torch.floor(cycles1))).to(torch.float32)
+        else:
+            phase1 = 2.0 * np.pi * cycles1
+        in_curr = (t_fast >= tau0).to(real_dtype)
+        sig = torch.polar(in_curr, phase1)
+
+        if self.waveform.n_chirps > 1 and float(np.max(tau0_np)) > self.waveform.t_pause:
+            in_prev_mask = gt_first & (t_fast < (tau0 - self.waveform.t_pause))
+            if bool(torch.any(in_prev_mask)):
+                tau_prev = tau_t - self.waveform.t_period
+                cycles2 = tau_prev * (slope * t_fast + f0 - 0.5 * slope * tau_prev)
+                if real_dtype == torch.float32:
+                    phase2 = (2.0 * np.pi * (cycles2 - torch.floor(cycles2))).to(torch.float32)
+                else:
+                    phase2 = 2.0 * np.pi * cycles2
+                sig = sig + torch.polar(in_prev_mask.to(real_dtype), phase2)
+
+        return sig
+
+    def _generate_numpy(
+        self,
+        filtered: Paths,
+        active_tx_idx: np.ndarray,
+    ) -> np.ndarray:
         n_rx = self.rx_antenna.num_ports
-        active_tx_idx = self._resolve_active_tx_indices()
         n_tx_active = int(active_tx_idx.size)
         n_c = self.waveform.n_chirps
         n_s = self.waveform.n_samples_per_chirp
         total_t = n_c * n_s
 
         if filtered.num_paths == 0:
-            cube = np.zeros((n_rx, n_tx_active, n_s, n_c), dtype=self.dtype)
-        else:
-            amplitudes, toa = filtered.cir(doppler_shift=False)
-            acc = np.zeros((n_rx, n_tx_active, total_t), dtype=np.complex128)
+            return np.zeros((n_rx, n_tx_active, n_s, n_c), dtype=self.dtype)
 
-            # 3. Chunked path accumulation: peak memory is O(chunk_size * N_chirps * N_samples)
+        amplitudes, toa = filtered.cir(doppler_shift=False)
+        acc = np.zeros((n_rx, n_tx_active, total_t), dtype=np.complex128)
+
+        for start in range(0, filtered.num_paths, self.chunk_size):
+            end = min(start + self.chunk_size, filtered.num_paths)
+
+            a_tx = self.tx_antenna.array_response_vector(
+                filtered.dod_theta[start:end], filtered.dod_phi[start:end]
+            )[active_tx_idx, :]  # (N_tx_active, B)
+            a_rx = self.rx_antenna.array_response_vector(
+                filtered.doa_theta[start:end], filtered.doa_phi[start:end]
+            )  # (N_rx, B)
+
+            if self.waveform.tdm_mimo and n_tx_active > 1:
+                for local_tx_i in range(n_tx_active):
+                    w_tx = self.waveform.synthesize_path_chunk(
+                        amplitudes[start:end],
+                        toa[start:end],
+                        filtered.doppler_vel[start:end],
+                        filtered.doppler_acc[start:end],
+                        slow_time_offset=local_tx_i * self.waveform.t_period,
+                        slow_time_scale=float(n_tx_active),
+                    )
+                    spatial_rx = a_rx * a_tx[local_tx_i : local_tx_i + 1, :]
+                    acc[:, local_tx_i, :] += spatial_rx @ w_tx
+            else:
+                w_chunk = self.waveform.synthesize_path_chunk(
+                    amplitudes[start:end],
+                    toa[start:end],
+                    filtered.doppler_vel[start:end],
+                    filtered.doppler_acc[start:end],
+                )
+                spatial = (a_rx[:, None, :] * a_tx[None, :, :]).reshape(
+                    n_rx * n_tx_active, end - start
+                )
+                acc += (spatial @ w_chunk).reshape(n_rx, n_tx_active, total_t)
+
+        return np.swapaxes(
+            acc.reshape(n_rx, n_tx_active, n_c, n_s), -1, -2
+        ).astype(self.dtype, copy=False)
+
+    def _generate_torch(
+        self,
+        filtered: Paths,
+        active_tx_idx: np.ndarray,
+    ) -> Any:
+        torch = require_torch()
+        dev = torch.device(self.device)
+        c_dtype = torch.complex64 if self.dtype_name == "complex64" else torch.complex128
+
+        n_rx = self.rx_antenna.num_ports
+        n_tx_active = int(active_tx_idx.size)
+        n_c = self.waveform.n_chirps
+        n_s = self.waveform.n_samples_per_chirp
+        total_t = n_c * n_s
+
+        if filtered.num_paths == 0:
+            return torch.zeros((n_rx, n_tx_active, n_s, n_c), dtype=c_dtype, device=dev)
+
+        amplitudes, toa = filtered.cir(doppler_shift=False)
+        a_conj_all = np.conj(amplitudes)
+
+        with torch.no_grad():
+            acc = torch.zeros((n_rx, n_tx_active, total_t), dtype=c_dtype, device=dev)
+
             for start in range(0, filtered.num_paths, self.chunk_size):
                 end = min(start + self.chunk_size, filtered.num_paths)
 
@@ -319,39 +444,81 @@ class RadarChannel:
                 a_rx = self.rx_antenna.array_response_vector(
                     filtered.doa_theta[start:end], filtered.doa_phi[start:end]
                 )  # (N_rx, B)
+                a_conj = a_conj_all[start:end]  # (B,)
 
                 if self.waveform.tdm_mimo and n_tx_active > 1:
-                    # TDM-MIMO: each active Tx transmits at staggered slow-time offsets
                     for local_tx_i in range(n_tx_active):
-                        w_tx = self.waveform.synthesize_path_chunk(
-                            amplitudes[start:end],
+                        w_tx = self._synthesize_chunk_torch(
                             toa[start:end],
                             filtered.doppler_vel[start:end],
                             filtered.doppler_acc[start:end],
                             slow_time_offset=local_tx_i * self.waveform.t_period,
                             slow_time_scale=float(n_tx_active),
                         )  # (B, T)
-                        spatial_rx = a_rx * a_tx[local_tx_i : local_tx_i + 1, :]  # (N_rx, B)
-                        acc[:, local_tx_i, :] += spatial_rx @ w_tx
+                        # Fold conj(a) into spatial matrix (N_rx, B) instead of (B, T)!
+                        spatial_np = (a_rx * a_tx[local_tx_i : local_tx_i + 1, :]) * a_conj[None, :]
+                        spatial_t = torch.as_tensor(spatial_np, dtype=c_dtype, device=dev)
+                        acc[:, local_tx_i, :].addmm_(spatial_t, w_tx)
                 else:
-                    w_chunk = self.waveform.synthesize_path_chunk(
-                        amplitudes[start:end],
+                    w_chunk = self._synthesize_chunk_torch(
                         toa[start:end],
                         filtered.doppler_vel[start:end],
                         filtered.doppler_acc[start:end],
                     )  # (B, T)
-                    # Combined spatial steering matrix: (N_rx * N_tx_active, B)
-                    spatial = (a_rx[:, None, :] * a_tx[None, :, :]).reshape(
-                        n_rx * n_tx_active, end - start
-                    )
-                    acc += (spatial @ w_chunk).reshape(n_rx, n_tx_active, total_t)
+                    # Fold conj(a) into tiny spatial matrix (N_rx * N_tx_active, B)
+                    spatial_np = (
+                        (a_rx[:, None, :] * a_tx[None, :, :]) * a_conj[None, None, :]
+                    ).reshape(n_rx * n_tx_active, end - start)
+                    spatial_t = torch.as_tensor(spatial_np, dtype=c_dtype, device=dev)
+                    acc.view(n_rx * n_tx_active, total_t).addmm_(spatial_t, w_chunk)
 
-            # Reshape (N_rx, N_tx_active, N_chirps, N_samples) -> (N_rx, N_tx_active, N_samples, N_chirps)
-            cube = np.swapaxes(
-                acc.reshape(n_rx, n_tx_active, n_c, n_s), -1, -2
-            ).astype(self.dtype, copy=False)
+            # (N_rx, N_tx_active, N_chirps, N_samples) -> (N_rx, N_tx_active, N_samples, N_chirps)
+            return acc.view(n_rx, n_tx_active, n_c, n_s).transpose(-1, -2).contiguous()
 
-        # 4. Optional physical RF receiver impairments in raw complex IQ domain
+    def generate(
+        self,
+        paths: Paths,
+        *,
+        rng: np.random.Generator | None = None,
+        warn_freq_mismatch: bool = True,
+        return_torch: bool = False,
+    ) -> Any:
+        """Synthesize the FMCW radar IF cube for ``paths``.
+
+        Returns
+        -------
+        np.ndarray | torch.Tensor
+            Complex radar IF cube with shape ``(N_rx_ports, N_tx_active, N_samples, N_chirps)``.
+        """
+        filtered = self._prepare_filtered_paths(paths, warn_freq_mismatch=warn_freq_mismatch)
+        self.last_num_paths = filtered.num_paths
+        active_tx_idx = self._resolve_active_tx_indices()
+
+        if self.backend == "torch":
+            cube_t = self._generate_torch(filtered, active_tx_idx)
+            if self.impairments is not None:
+                cube_np = apply_rf_impairments(
+                    cube_t.detach().cpu().numpy(),
+                    self.impairments,
+                    fs_hz=self.waveform.fs,
+                    fast_time_axis=-2,
+                    slow_time_axis=-1,
+                    rng=rng,
+                )
+                self.coeffs = cube_np
+                if return_torch:
+                    torch = require_torch()
+                    return torch.as_tensor(cube_np, device=self.device)
+                return cube_np
+
+            if return_torch:
+                self.coeffs = cube_t
+                return cube_t
+            cube_np = cube_t.detach().cpu().numpy()
+            self.coeffs = cube_np
+            return cube_np
+
+        cube = self._generate_numpy(filtered, active_tx_idx)
         if self.impairments is not None:
             cube = apply_rf_impairments(
                 cube,
@@ -363,4 +530,51 @@ class RadarChannel:
             )
 
         self.coeffs = cube
+        if return_torch:
+            torch = require_torch()
+            return torch.as_tensor(cube)
         return cube
+
+    def generate_batch(
+        self,
+        paths_list: Sequence[Paths],
+        *,
+        rng: np.random.Generator | None = None,
+        warn_freq_mismatch: bool = True,
+        return_torch: bool = False,
+    ) -> Any:
+        """Synthesize a batch of scenes, keeping waveform grids resident on GPU and warning once.
+
+        Returns
+        -------
+        np.ndarray | torch.Tensor
+            Stacked complex radar cubes of shape ``(B, N_rx_ports, N_tx_active, N_samples, N_chirps)``.
+        """
+        if len(paths_list) == 0:
+            n_rx = self.rx_antenna.num_ports
+            n_tx = int(self._resolve_active_tx_indices().size)
+            shape = (0, n_rx, n_tx, self.waveform.n_samples_per_chirp, self.waveform.n_chirps)
+            if return_torch:
+                torch = require_torch()
+                c_dtype = torch.complex64 if self.dtype_name == "complex64" else torch.complex128
+                return torch.empty(shape, dtype=c_dtype, device=self.device)
+            return np.empty(shape, dtype=self.dtype)
+
+        results = []
+        warned = False
+        for paths in paths_list:
+            do_warn = warn_freq_mismatch and not warned
+            cube = self.generate(
+                paths,
+                rng=rng,
+                warn_freq_mismatch=do_warn,
+                return_torch=return_torch,
+            )
+            if do_warn:
+                warned = True
+            results.append(cube)
+
+        if return_torch:
+            torch = require_torch()
+            return torch.stack(results, dim=0)
+        return np.stack(results, axis=0)

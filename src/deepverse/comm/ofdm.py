@@ -6,16 +6,18 @@ Improvements over legacy 0.x ``wireless/Channel.py``:
   hardware elevation sub-array combining (e.g., 16x4 UPA -> 16 azimuth ports).
 - Cleanly returns a zero-filled tensor when a link has 0 active paths (instead of ``None``).
 - Optional physical RF impairments (AWGN, LO phase noise) via ``RFImpairmentsConfig``.
+- Supports NumPy CPU (default) and optional PyTorch CPU/CUDA via ``device`` & ``backend``.
 """
 
 from __future__ import annotations
 
-from typing import Literal, Sequence
+from typing import Any, Literal, Sequence
 
 import numpy as np
 
 from ..config.schema import CommConfig, RFImpairmentsConfig
 from ..physics.antenna import Antenna
+from ..physics.backend import BackendName, require_torch, resolve_backend_and_device
 from ..physics.impairments import apply_rf_impairments
 from ..physics.paths import Paths
 
@@ -61,7 +63,7 @@ def ofdm_subcarrier_frequencies(
 
 
 class OFDMChannel:
-    """Vectorized frequency-domain OFDM MIMO channel generator."""
+    """Vectorized frequency-domain OFDM MIMO channel generator (NumPy CPU or PyTorch CPU/CUDA)."""
 
     def __init__(
         self,
@@ -77,9 +79,12 @@ class OFDMChannel:
         max_num_paths: int | None = None,
         impairments: RFImpairmentsConfig | None = None,
         dtype: Literal["complex64", "complex128"] = "complex128",
+        device: str = "cpu",
+        backend: BackendName = "auto",
     ) -> None:
         if carrier_freq <= 0:
             raise ValueError(f"carrier_freq must be > 0 Hz, got {carrier_freq}.")
+        self.backend, self.device = resolve_backend_and_device(device=device, backend=backend)
         self.tx_antenna = tx_antenna
         self.rx_antenna = rx_antenna
         self.carrier_freq = float(carrier_freq)
@@ -94,6 +99,7 @@ class OFDMChannel:
         self.centered_subcarriers = bool(centered_subcarriers)
         self.max_num_paths = max_num_paths
         self.impairments = impairments
+        self.dtype_name: Literal["complex64", "complex128"] = dtype
         self.dtype = np.complex64 if dtype == "complex64" else np.complex128
 
         self.subcarrier_freqs: np.ndarray = ofdm_subcarrier_frequencies(
@@ -102,8 +108,9 @@ class OFDMChannel:
             total_subcarriers=self.total_subcarriers,
             centered=self.centered_subcarriers,
         )
-        self.coeffs: np.ndarray | None = None
+        self.coeffs: Any = None
         self.last_num_paths: int = 0
+        self._torch_sc_freqs: Any = None
 
     @classmethod
     def from_config(
@@ -114,9 +121,12 @@ class OFDMChannel:
         carrier_freq: float,
         *,
         dtype: Literal["complex64", "complex128"] = "complex128",
+        device: str = "cpu",
+        backend: BackendName = "auto",
     ) -> OFDMChannel:
         """Instantiate an ``OFDMChannel`` from a validated ``CommConfig``."""
         effective_cf = comm_cfg.carrier_freq if comm_cfg.carrier_freq is not None else carrier_freq
+        has_imp = comm_cfg.impairments.enable_noise or comm_cfg.impairments.lo_phase_noise_std_rad > 0
         return cls(
             tx_antenna=tx_antenna,
             rx_antenna=rx_antenna,
@@ -126,9 +136,59 @@ class OFDMChannel:
             selected_subcarriers=comm_cfg.ofdm.selected_subcarriers,
             doppler_shift=comm_cfg.enable_doppler,
             max_num_paths=comm_cfg.num_paths,
-            impairments=comm_cfg.impairments if comm_cfg.impairments.enable_noise or comm_cfg.impairments.lo_phase_noise_std_rad > 0 else None,
+            impairments=comm_cfg.impairments if has_imp else None,
             dtype=dtype,
+            device=device,
+            backend=backend,
         )
+
+    def _generate_torch(
+        self,
+        local_paths: Paths,
+        time_offset: float | None,
+    ) -> Any:
+        torch = require_torch()
+        dev = torch.device(self.device)
+        c_dtype = torch.complex64 if self.dtype_name == "complex64" else torch.complex128
+        real_dtype = torch.float32 if self.dtype_name == "complex64" else torch.float64
+
+        n_rx = self.rx_antenna.num_ports
+        n_tx = self.tx_antenna.num_ports
+        n_sc = int(self.subcarrier_freqs.shape[0])
+
+        if local_paths.num_paths == 0:
+            return torch.zeros((n_rx, n_tx, n_sc), dtype=c_dtype, device=dev)
+
+        if self._torch_sc_freqs is None:
+            self._torch_sc_freqs = torch.as_tensor(
+                self.subcarrier_freqs, dtype=torch.float64, device=dev
+            ).reshape(1, -1)
+
+        a_tx = self.tx_antenna.array_response_vector(local_paths.dod_theta, local_paths.dod_phi)
+        a_rx = self.rx_antenna.array_response_vector(local_paths.doa_theta, local_paths.doa_phi)
+        eval_paths = (
+            local_paths
+            if local_paths.carrier_freq == self.carrier_freq
+            else local_paths.with_carrier_freq(self.carrier_freq)
+        )
+        a, tau = eval_paths.cir(doppler_shift=self.doppler_shift, time_offset=time_offset)
+        scale = 1.0 / np.sqrt(self.total_subcarriers)
+
+        # Fold path amplitude and 1/sqrt(K) into tiny spatial matrix (N_rx * N_tx, P)
+        spatial_np = (
+            (a_rx[:, None, :] * a_tx[None, :, :]) * (a * scale)[None, None, :]
+        ).reshape(n_rx * n_tx, local_paths.num_paths)
+
+        with torch.no_grad():
+            spatial_t = torch.as_tensor(spatial_np, dtype=c_dtype, device=dev)
+            tau_t = torch.as_tensor(tau, dtype=torch.float64, device=dev).reshape(-1, 1)
+            cycles = -(tau_t * self._torch_sc_freqs)
+            if real_dtype == torch.float32:
+                phase = (2.0 * np.pi * (cycles - torch.floor(cycles))).to(torch.float32)
+            else:
+                phase = 2.0 * np.pi * cycles
+            freq_phase = torch.polar(torch.ones_like(phase), phase)
+            return (spatial_t @ freq_phase).view(n_rx, n_tx, n_sc).contiguous()
 
     def generate(
         self,
@@ -136,20 +196,9 @@ class OFDMChannel:
         *,
         time_offset: float | None = None,
         rng: np.random.Generator | None = None,
-    ) -> np.ndarray:
-        """Synthesize the MIMO OFDM channel tensor ``H`` of shape ``(N_rx_ports, N_tx_ports, K_sel)``.
-
-        Parameters
-        ----------
-        paths : Paths
-            Raw global-frame ``Paths`` (``antenna_applied=False``) or pre-transformed
-            local-frame ``Paths`` (``antenna_applied=True``).
-        time_offset : float | None
-            Optional evaluation time ``t`` (seconds) for Doppler phase shift; when ``None``,
-            evaluates Doppler at ``t = paths.toa``.
-        rng : np.random.Generator | None
-            Optional RNG for RF impairments.
-        """
+        return_torch: bool = False,
+    ) -> Any:
+        """Synthesize the MIMO OFDM channel tensor ``H`` of shape ``(N_rx_ports, N_tx_ports, K_sel)``."""
         local_paths = (
             paths
             if paths.antenna_applied
@@ -163,20 +212,42 @@ class OFDMChannel:
         n_tx = self.tx_antenna.num_ports
         n_sc = int(self.subcarrier_freqs.shape[0])
 
+        if self.backend == "torch":
+            ch_t = self._generate_torch(local_paths, time_offset=time_offset)
+            if self.impairments is not None:
+                ch_np = apply_rf_impairments(
+                    ch_t.detach().cpu().numpy(),
+                    self.impairments,
+                    fs_hz=self.bandwidth_hz,
+                    fast_time_axis=-1,
+                    slow_time_axis=-1,
+                    rng=rng,
+                )
+                self.coeffs = ch_np
+                if return_torch:
+                    torch = require_torch()
+                    return torch.as_tensor(ch_np, device=self.device)
+                return ch_np
+
+            if return_torch:
+                self.coeffs = ch_t
+                return ch_t
+            ch_np = ch_t.detach().cpu().numpy()
+            self.coeffs = ch_np
+            return ch_np
+
         if local_paths.num_paths == 0:
             channel = np.zeros((n_rx, n_tx, n_sc), dtype=self.dtype)
         else:
             a_tx = self.tx_antenna.array_response_vector(
                 local_paths.dod_theta, local_paths.dod_phi
-            )  # (N_tx, P)
+            )
             a_rx = self.rx_antenna.array_response_vector(
                 local_paths.doa_theta, local_paths.doa_phi
-            )  # (N_rx, P)
+            )
             spatial = (a_rx[:, None, :] * a_tx[None, :, :]).reshape(
                 n_rx * n_tx, local_paths.num_paths
             )
-
-            # Evaluate CIR at channel's carrier frequency if different from paths.carrier_freq
             eval_paths = (
                 local_paths
                 if local_paths.carrier_freq == self.carrier_freq
@@ -203,4 +274,33 @@ class OFDMChannel:
             )
 
         self.coeffs = channel
+        if return_torch:
+            torch = require_torch()
+            return torch.as_tensor(channel)
         return channel
+
+    def generate_batch(
+        self,
+        paths_list: Sequence[Paths],
+        *,
+        time_offset: float | None = None,
+        rng: np.random.Generator | None = None,
+        return_torch: bool = False,
+    ) -> Any:
+        """Synthesize a batch of OFDM MIMO channels of shape ``(B, N_rx_ports, N_tx_ports, K_sel)``."""
+        if len(paths_list) == 0:
+            shape = (0, self.rx_antenna.num_ports, self.tx_antenna.num_ports, int(self.subcarrier_freqs.shape[0]))
+            if return_torch:
+                torch = require_torch()
+                c_dtype = torch.complex64 if self.dtype_name == "complex64" else torch.complex128
+                return torch.empty(shape, dtype=c_dtype, device=self.device)
+            return np.empty(shape, dtype=self.dtype)
+
+        results = [
+            self.generate(p, time_offset=time_offset, rng=rng, return_torch=return_torch)
+            for p in paths_list
+        ]
+        if return_torch:
+            torch = require_torch()
+            return torch.stack(results, dim=0)
+        return np.stack(results, axis=0)

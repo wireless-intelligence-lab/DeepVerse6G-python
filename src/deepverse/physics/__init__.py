@@ -1,6 +1,13 @@
 """Core physical models for DeepVerse."""
 
 from .antenna import Antenna, create_antennas
+from .backend import (
+    BackendName,
+    is_cuda_available,
+    is_torch_available,
+    require_torch,
+    resolve_backend_and_device,
+)
 from .constants import (
     BOLTZMANN_K,
     REFERENCE_TEMP_K,
@@ -34,7 +41,12 @@ __all__ = [
     "REFERENCE_TEMP_K",
     "SPEED_OF_LIGHT",
     "Antenna",
+    "BackendName",
     "Paths",
+    "is_cuda_available",
+    "is_torch_available",
+    "require_torch",
+    "resolve_backend_and_device",
     "add_awgn",
     "apply_adc_quantization",
     "apply_if_highpass_filter",

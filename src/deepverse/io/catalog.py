@@ -1,0 +1,406 @@
+"""One-time scenario directory indexer and zero-config discovery for DeepVerse.
+
+Replaces legacy 0.x per-scene ``glob`` + regex + ``pandas.DataFrame`` scanning (Bug #9)
+with a single lightweight ``os.scandir`` pass and optional ``catalog.json`` cache.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import scipy.io
+import yaml
+from natsort import natsorted
+
+from ..config.schema import (
+    CommConfig,
+    DeepVerseConfig,
+    RadarConfig,
+    SensorConfig,
+)
+
+_SCENE_DIR_RE = re.compile(r"^scene_(\d+)$")
+_BS_BS_FILE_RE = re.compile(r"^BS(\d+)_BS\.mat$")
+_BS_UE_FILE_RE = re.compile(r"^BS(\d+)_UE_(\d+)-(\d+)\.mat$")
+
+CATALOG_SCHEMA_VERSION = 1
+
+
+@dataclass(frozen=True)
+class ScenarioParams:
+    """Scenario-level wireless metadata parsed once from ``wireless/params.mat``."""
+
+    carrier_freq: float  # Hz
+    tx_power_dbm: float  # dBm
+    num_bs: int
+    user_grids: list[list[int]] = field(default_factory=list)
+    doppler_available: bool = False
+    dual_polar_available: bool = False
+
+    @classmethod
+    def from_mat(cls, path: str | Path) -> ScenarioParams:
+        """Load scenario metadata from a DeepVerse ``params.mat`` file."""
+        mat_path = Path(path)
+        if not mat_path.is_file():
+            raise FileNotFoundError(f"Scenario params file not found: {mat_path}")
+        data = scipy.io.loadmat(mat_path)
+        try:
+            cf = float(np.asarray(data["carrier_freq"]).reshape(-1)[0])
+            tx_pow = float(np.asarray(data["transmit_power"]).reshape(-1)[0])
+            num_bs = int(np.asarray(data["num_BS"]).reshape(-1)[0])
+            grids = np.asarray(data["user_grids"], dtype=int).tolist()
+            doppler = bool(int(np.asarray(data["doppler_available"]).reshape(-1)[0]))
+            polar = bool(int(np.asarray(data["dual_polar_available"]).reshape(-1)[0]))
+        except KeyError as exc:
+            raise KeyError(
+                f"Missing required key {exc} in scenario params file {mat_path}."
+            ) from exc
+
+        return cls(
+            carrier_freq=cf,
+            tx_power_dbm=tx_pow,
+            num_bs=num_bs,
+            user_grids=grids,
+            doppler_available=doppler,
+            dual_polar_available=polar,
+        )
+
+
+@dataclass(frozen=True)
+class UEFileSpan:
+    """Maps a single ``BS{tx}_UE_{start}-{end}.mat`` file to its 0-based UE index range."""
+
+    filename: str
+    tx_bs_0based: int
+    ue_start: int
+    ue_end: int  # Filename upper bound; exact count validated from file on load
+
+
+@dataclass(frozen=True)
+class SensorEntry:
+    """Discovered non-RF sensor entry from ``param/scenario.yaml``."""
+
+    sensor_id: str
+    modality: str
+    directory: str  # Relative to scenario_root
+    properties: dict[str, Any] = field(default_factory=dict)
+    num_files: int = 0
+
+
+@dataclass
+class ScenarioCatalog:
+    """Lightweight one-time index of a DeepVerse scenario folder.
+
+    Scans the filesystem once with ``os.scandir`` (no ``glob``, no ``pandas``),
+    eliminating per-scene directory listing overhead on 7,000+ scene scenarios.
+    """
+
+    scenario_root: Path
+    scenario_name: str
+    wireless_params: ScenarioParams | None
+    scene_ids: list[int]
+    bs_ids_1based: list[int]
+    num_ue_estimate: int
+    # Per-tx (0-based) BS-UE filename spans discovered from the scenario template
+    ue_file_spans: dict[int, list[UEFileSpan]]
+    # Relative paths to discovered sensors and mobility file
+    cameras: list[SensorEntry] = field(default_factory=list)
+    lidars: list[SensorEntry] = field(default_factory=list)
+    mobility_file: str | None = None
+    # Auto-discovered config file (param/config.yaml | .json | .m), if present
+    detected_config_path: str | None = None
+
+    @property
+    def num_scenes(self) -> int:
+        return len(self.scene_ids)
+
+    @property
+    def num_bs(self) -> int:
+        if self.wireless_params is not None:
+            return self.wireless_params.num_bs
+        return len(self.bs_ids_1based)
+
+    @property
+    def wireless_dir(self) -> Path:
+        return self.scenario_root / "wireless"
+
+    def scene_dir(self, scene_id: int) -> Path:
+        return self.wireless_dir / f"scene_{scene_id}"
+
+    def bs_bs_mat_path(self, scene_id: int, tx_bs_0based: int) -> Path:
+        return self.scene_dir(scene_id) / f"BS{tx_bs_0based + 1}_BS.mat"
+
+    def bs_ue_mat_path(self, scene_id: int, tx_bs_0based: int, ue_idx: int) -> tuple[Path, int]:
+        """Resolve ``(mat_path, ue_start)`` for a given ``(scene_id, tx_bs_0based, ue_idx)``."""
+        spans = self.ue_file_spans.get(tx_bs_0based, [])
+        for span in spans:
+            if span.ue_start <= ue_idx <= span.ue_end:
+                return self.scene_dir(scene_id) / span.filename, span.ue_start
+        # Fallback: scan the specific scene directory once if scene layout differs from template
+        scene_path = self.scene_dir(scene_id)
+        if scene_path.is_dir():
+            for entry in os.scandir(scene_path):
+                m = _BS_UE_FILE_RE.match(entry.name)
+                if m and int(m.group(1)) - 1 == tx_bs_0based:
+                    start, end = int(m.group(2)), int(m.group(3))
+                    if start <= ue_idx <= end:
+                        return Path(entry.path), start
+        raise FileNotFoundError(
+            f"No BS{tx_bs_0based + 1}_UE_*.mat file covering ue_idx={ue_idx} "
+            f"in scene_{scene_id} ({scene_path})."
+        )
+
+    @classmethod
+    def discover(
+        cls,
+        scenario_root: str | Path,
+        *,
+        use_cache: bool = True,
+        cache_filename: str = "catalog.json",
+    ) -> ScenarioCatalog:
+        """Index a DeepVerse scenario folder once (or load cached ``param/catalog.json``)."""
+        root = Path(scenario_root).resolve()
+        if not root.is_dir():
+            raise FileNotFoundError(f"Scenario directory not found: {root}")
+
+        cache_path = root / "param" / cache_filename
+        if use_cache and cache_path.is_file():
+            try:
+                return cls.from_json(cache_path, scenario_root=root)
+            except Exception:
+                # Stale or incompatible cache -> rebuild cleanly
+                pass
+
+        # 1. Auto-detect config file (prefer v1 YAML/JSON over legacy .m)
+        detected_cfg: str | None = None
+        param_dir = root / "param"
+        for candidate in ("config.yaml", "config.yml", "config.json", "config.m"):
+            cand_path = param_dir / candidate
+            if cand_path.is_file():
+                detected_cfg = str(cand_path.relative_to(root).as_posix())
+                break
+
+        # 2. Scan wireless/params.mat and wireless/scene_* with fast os.scandir
+        wireless_dir = root / "wireless"
+        wireless_params: ScenarioParams | None = None
+        scene_ids: list[int] = []
+        bs_ids_set: set[int] = set()
+        ue_spans: dict[int, list[UEFileSpan]] = {}
+        num_ue_estimate = 0
+
+        if wireless_dir.is_dir():
+            params_mat = wireless_dir / "params.mat"
+            if params_mat.is_file():
+                wireless_params = ScenarioParams.from_mat(params_mat)
+
+            with os.scandir(wireless_dir) as it:
+                for entry in it:
+                    if entry.is_dir():
+                        m = _SCENE_DIR_RE.match(entry.name)
+                        if m:
+                            scene_ids.append(int(m.group(1)))
+            scene_ids.sort()
+
+            # Inspect the first scene once to discover BS and UE file templates
+            if scene_ids:
+                first_scene = wireless_dir / f"scene_{scene_ids[0]}"
+                with os.scandir(first_scene) as it:
+                    for entry in it:
+                        if not entry.is_file():
+                            continue
+                        m_bs = _BS_BS_FILE_RE.match(entry.name)
+                        if m_bs:
+                            bs_ids_set.add(int(m_bs.group(1)))
+                            continue
+                        m_ue = _BS_UE_FILE_RE.match(entry.name)
+                        if m_ue:
+                            tx_1 = int(m_ue.group(1))
+                            u_start = int(m_ue.group(2))
+                            u_end = int(m_ue.group(3))
+                            bs_ids_set.add(tx_1)
+                            ue_spans.setdefault(tx_1 - 1, []).append(
+                                UEFileSpan(
+                                    filename=entry.name,
+                                    tx_bs_0based=tx_1 - 1,
+                                    ue_start=u_start,
+                                    ue_end=u_end,
+                                )
+                            )
+
+                for tx_k in ue_spans:
+                    ue_spans[tx_k].sort(key=lambda s: s.ue_start)
+
+                # Inspect exact UE count from first BS's UE files (avoids inclusive/exclusive ambiguity)
+                if ue_spans:
+                    first_tx = min(ue_spans.keys())
+                    total_ues = 0
+                    for span in ue_spans[first_tx]:
+                        try:
+                            mat = scipy.io.loadmat(
+                                first_scene / span.filename, variable_names=["rx_locs"]
+                            )
+                            if "rx_locs" in mat:
+                                total_ues += int(np.asarray(mat["rx_locs"]).shape[0])
+                            else:
+                                total_ues += max(0, span.ue_end - span.ue_start + 1)
+                        except Exception:
+                            total_ues += max(0, span.ue_end - span.ue_start + 1)
+                    num_ue_estimate = total_ues
+
+        if wireless_params is not None and not bs_ids_set:
+            bs_ids_1based = list(range(1, wireless_params.num_bs + 1))
+        else:
+            bs_ids_1based = sorted(bs_ids_set)
+
+        # 3. Parse param/scenario.yaml for camera, LiDAR, and mobility metadata
+        cameras: list[SensorEntry] = []
+        lidars: list[SensorEntry] = []
+        mobility_file: str | None = None
+
+        scenario_yaml = param_dir / "scenario.yaml"
+        if scenario_yaml.is_file():
+            sc_meta = yaml.safe_load(scenario_yaml.read_text(encoding="utf-8")) or {}
+            for mod in sc_meta.get("modalities", []):
+                mod_name = str(mod.get("name", ""))
+                mod_rel = str(mod.get("path", ""))
+                mod_abs = root / mod_rel
+                if "object" in mod_name.lower():
+                    if mod_abs.is_file():
+                        mobility_file = Path(mod_rel).as_posix()
+                    continue
+
+                for sensor in mod.get("sensors", []):
+                    sid = str(sensor.get("id", ""))
+                    s_dir = mod_abs / sid
+                    n_files = 0
+                    if s_dir.is_dir():
+                        with os.scandir(s_dir) as it:
+                            n_files = sum(1 for e in it if e.is_file())
+                    entry = SensorEntry(
+                        sensor_id=sid,
+                        modality=mod_name,
+                        directory=(Path(mod_rel) / sid).as_posix(),
+                        properties=dict(sensor.get("properties", {}) or {}),
+                        num_files=n_files,
+                    )
+                    if mod_name.lower() == "camera":
+                        cameras.append(entry)
+                    elif mod_name.lower() == "lidar":
+                        lidars.append(entry)
+
+        return cls(
+            scenario_root=root,
+            scenario_name=root.name,
+            wireless_params=wireless_params,
+            scene_ids=scene_ids,
+            bs_ids_1based=bs_ids_1based,
+            num_ue_estimate=num_ue_estimate,
+            ue_file_spans=ue_spans,
+            cameras=cameras,
+            lidars=lidars,
+            mobility_file=mobility_file,
+            detected_config_path=detected_cfg,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": CATALOG_SCHEMA_VERSION,
+            "scenario_name": self.scenario_name,
+            "wireless_params": None if self.wireless_params is None else asdict(self.wireless_params),
+            "scene_ids": self.scene_ids,
+            "bs_ids_1based": self.bs_ids_1based,
+            "num_ue_estimate": self.num_ue_estimate,
+            "ue_file_spans": {
+                str(k): [asdict(span) for span in v] for k, v in self.ue_file_spans.items()
+            },
+            "cameras": [asdict(c) for c in self.cameras],
+            "lidars": [asdict(l) for l in self.lidars],
+            "mobility_file": self.mobility_file,
+            "detected_config_path": self.detected_config_path,
+        }
+
+    def save_json(self, path: str | Path | None = None) -> Path:
+        """Persist catalog index to JSON (defaults to ``<scenario_root>/param/catalog.json``)."""
+        out = Path(path) if path is not None else (self.scenario_root / "param" / "catalog.json")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
+        return out
+
+    @classmethod
+    def from_json(cls, path: str | Path, *, scenario_root: str | Path | None = None) -> ScenarioCatalog:
+        """Load a previously saved ``catalog.json`` index."""
+        json_path = Path(path)
+        payload = json.loads(json_path.read_text(encoding="utf-8"))
+        if payload.get("schema_version") != CATALOG_SCHEMA_VERSION:
+            raise ValueError(
+                f"Incompatible catalog schema version {payload.get('schema_version')!r}."
+            )
+        root = (
+            Path(scenario_root).resolve()
+            if scenario_root is not None
+            else json_path.parent.parent.resolve()
+        )
+        wp_raw = payload.get("wireless_params")
+        wp = None if wp_raw is None else ScenarioParams(**wp_raw)
+        ue_spans = {
+            int(k): [UEFileSpan(**item) for item in v]
+            for k, v in (payload.get("ue_file_spans") or {}).items()
+        }
+        return cls(
+            scenario_root=root,
+            scenario_name=payload["scenario_name"],
+            wireless_params=wp,
+            scene_ids=list(payload["scene_ids"]),
+            bs_ids_1based=list(payload["bs_ids_1based"]),
+            num_ue_estimate=int(payload["num_ue_estimate"]),
+            ue_file_spans=ue_spans,
+            cameras=[SensorEntry(**c) for c in payload.get("cameras", [])],
+            lidars=[SensorEntry(**l) for l in payload.get("lidars", [])],
+            mobility_file=payload.get("mobility_file"),
+            detected_config_path=payload.get("detected_config_path"),
+        )
+
+    def list_sensor_files(self, entry: SensorEntry) -> list[Path]:
+        """Return naturally sorted file paths for a discovered camera/LiDAR sensor."""
+        s_dir = self.scenario_root / entry.directory
+        if not s_dir.is_dir():
+            return []
+        files = [Path(e.path) for e in os.scandir(s_dir) if e.is_file()]
+        return list(natsorted(files, key=lambda p: p.name))
+
+
+def build_default_config(catalog: ScenarioCatalog) -> DeepVerseConfig:
+    """Build a valid zero-config ``DeepVerseConfig`` from auto-discovered scenario metadata.
+
+    Allows ``dv.open("scenarios/DT31")`` to work out of the box when no ``config.yaml``
+    or ``config.m`` exists yet in the scenario folder.
+    """
+    has_wireless = catalog.wireless_params is not None and catalog.num_scenes > 0
+    bs_ids = catalog.bs_ids_1based if catalog.bs_ids_1based else [1]
+    return DeepVerseConfig(
+        dataset_folder=str(catalog.scenario_root.parent),
+        scenario=catalog.scenario_name,
+        basestations=bs_ids,
+        scenes=list(catalog.scene_ids) if catalog.scene_ids else None,
+        comm=CommConfig(
+            enable=has_wireless and catalog.num_ue_estimate > 0,
+            enable_doppler=bool(catalog.wireless_params.doppler_available)
+            if catalog.wireless_params
+            else False,
+        ),
+        radar=RadarConfig(
+            enable=has_wireless,
+        ),
+        sensors=SensorConfig(
+            camera=len(catalog.cameras) > 0,
+            camera_ids=list(range(1, len(catalog.cameras) + 1)) if catalog.cameras else None,
+            lidar=len(catalog.lidars) > 0,
+            position=catalog.mobility_file is not None,
+        ),
+    )
